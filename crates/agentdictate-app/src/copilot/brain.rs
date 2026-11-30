@@ -135,15 +135,26 @@ fn leadlord(entry: &str, token: &str, query: &str) -> anyhow::Result<String> {
     if entry.trim().is_empty() {
         bail!("Choose the Leadlord Brain CLI in settings.");
     }
+    // `entry` is Leadlord's `packages/hq-cli/src/index.ts`, the `pnpm run hq` CLI.
     let read = |args: &[&str]| command(entry, token, args);
     collect(
         BrainSource::Leadlord,
-        read(&["search", "--query", query, "--limit", "2"])?,
+        read(&[
+            "brain", "search", "--query", query, "--limit", "2", "--json",
+        ])?,
         |item| {
             let path = item["path"]
                 .as_str()
                 .context("Leadlord returned no page path.")?;
-            let page = read(&["read", "--path", path, "--max-chars", "4000"])?;
+            let page = read(&[
+                "brain",
+                "read",
+                "--path",
+                path,
+                "--max-chars",
+                "4000",
+                "--json",
+            ])?;
             if page["revision"] != item["revision"] {
                 bail!("Leadlord page changed during retrieval. Ask again for current context.");
             }

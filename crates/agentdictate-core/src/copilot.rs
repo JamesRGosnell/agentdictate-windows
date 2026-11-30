@@ -612,7 +612,7 @@ pub struct CopilotSettings {
     pub brain_source: BrainSource,
     /// A separately enrolled HQ CLI profile, never the owner's default login.
     pub personal_hq_profile: String,
-    /// Leadlord's installed hq-brain-index.ts entry point (launched with Node).
+    /// Leadlord's HQ CLI entry point, packages/hq-cli/src/index.ts (launched with Node).
     pub leadlord_brain_cli: String,
     /// Bitwarden machine-account access token, stored with the protected settings.
     pub leadlord_bws_access_token: String,

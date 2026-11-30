@@ -234,14 +234,16 @@ production reader without opening the copilot, capturing audio/screens, sending
 a model request, or printing private source text.
 
 For Leadlord, choose it as Company knowledge, then enter the installed
-`packages/hq-cli/src/hq-brain-index.ts` path in **Leadlord brain**, which
-appears below it. Enter a Bitwarden Secrets Manager access token for an existing
-appropriately scoped company machine account in **Bitwarden access token**, then
-save. The masked token is stored with the owner-protected copilot settings and
-redacted from settings logs. It is passed to the child CLI through
-`BWS_ACCESS_TOKEN`, never command arguments or model prompts. Node, `bws`, and
+`packages/hq-cli/src/index.ts` path (Leadlord's `pnpm run hq` CLI) in
+**Leadlord brain**, which appears below it. The CLI reads the Bitwarden Secrets
+Manager access token from `BWS_ACCESS_TOKEN`: leave **Bitwarden access token**
+empty to use the one in your user environment, or enter one for an existing
+appropriately scoped company machine account, then save. A token entered there
+is stored with the owner-protected copilot settings, redacted from settings
+logs, and passed to the child CLI as `BWS_ACCESS_TOKEN`, never in command
+arguments or model prompts. Node, `bws`, and
 the checkout's CLI dependencies must be available to the desktop process. The
-copilot invokes only bounded `search` and `read` commands, without a shell;
+copilot invokes only bounded `brain search` and `brain read` commands, without a shell;
 the HQ CLI's underlying shared credential can still have broader permissions.
 A changed revision requires a fresh read.
 

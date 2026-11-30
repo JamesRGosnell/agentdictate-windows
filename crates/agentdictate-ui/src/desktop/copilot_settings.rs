@@ -148,7 +148,7 @@ impl CopilotSettingsState {
         });
         let leadlord_cli = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Path to Leadlord's hq-brain-index.ts")
+                .placeholder("Path to Leadlord's packages/hq-cli/src/index.ts")
                 .default_value(settings.leadlord_brain_cli.clone())
         });
         let leadlord_token = cx.new(|cx| {
@@ -877,7 +877,7 @@ pub(super) fn section(
                 .child(input_save_row(
                     "copilot-settings-leadlord-cli",
                     "Leadlord brain",
-                    "Path to Leadlord's hq-brain-index.ts",
+                    "Path to Leadlord's packages/hq-cli/src/index.ts",
                     &leadlord_cli,
                     "copilot-settings-save-leadlord-cli",
                     theme,
