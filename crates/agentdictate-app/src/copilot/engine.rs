@@ -40,7 +40,10 @@ use super::{
     knowledge::{Knowledge, fingerprint},
     live::{LiveCommand, LiveEvent, LiveFactory, LiveStream},
     names::{Clue, Roster},
-    providers::{AnswerProvider, AnswerRequest, complete, judge_turn, replacement_for},
+    providers::{
+        AnswerProvider, AnswerRequest, DOCUMENT_MAX_TOKENS, complete, complete_document,
+        judge_turn, replacement_for,
+    },
     reveal::RevealGate,
     stream::StreamEvent,
     vad::{SegmentEvent, Utterance, wav_bytes},
@@ -72,6 +75,10 @@ const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(25);
 const IDLE_TICK: Duration = Duration::from_millis(250);
 /// How long the wrap-up stays open when the user leaves it alone.
 const WRAP_UP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Longest the notes' summary is waited for, a second attempt included. The
+/// transcript is already saved by then, and a service that goes quiet is
+/// given up on sooner.
+const NOTES_WAIT: Duration = Duration::from_secs(120);
 const ECHO_WAIT: Duration = Duration::from_secs(4);
 /// Longest a microphone line waits for the other side to finish speaking;
 /// covers the longest system-audio utterance (18 s) plus its transcription.
@@ -3202,6 +3209,10 @@ impl Engine {
                             StreamEvent::Source(source) => {
                                 gate.send(CopilotEvent::AnswerSource { id, source });
                             }
+                            // What was said so far still helps mid-call.
+                            StreamEvent::CutOff => {
+                                tracing::warn!(answer_id = id, "copilot answer was cut off");
+                            }
                             StreamEvent::Done | StreamEvent::Error(_) => {}
                         }
                     })
@@ -3865,7 +3876,7 @@ impl Engine {
             (self.ui)(CopilotEvent::Ending);
         }
         // The notes are saved before the summary is asked for, which can
-        // take half a minute: closing the copilot meanwhile loses nothing.
+        // take a minute: closing the copilot meanwhile loses nothing.
         let saved = self.save_notes(None);
         let summary = self.summarize();
         let saved = if summary.is_some() || saved.is_err() {
@@ -3959,6 +3970,14 @@ impl Engine {
             }
             user.push_str("</my_notes>");
         }
+        let name = self.user_name();
+        if !name.is_empty() {
+            user.push_str(&format!(
+                "
+
+My name is {name}. Sign the follow-up email with it."
+            ));
+        }
         let request = AnswerRequest {
             system: notes_prompt(self.settings.mode),
             user,
@@ -3966,7 +3985,7 @@ impl Engine {
             model: settings.answer_model(),
             effort: CopilotEffort::Low,
             web_search: false,
-            max_output_tokens: 2048,
+            max_output_tokens: DOCUMENT_MAX_TOKENS,
             cache_key: format!("{}-notes", self.session_key),
         };
         let providers = Arc::clone(&self.services.providers);
@@ -3976,16 +3995,19 @@ impl Engine {
             .spawn(move || {
                 let cancel = AtomicBool::new(false);
                 let result = providers(&settings)
-                    .and_then(|provider| complete(provider.as_ref(), &request, &cancel));
+                    .and_then(|provider| complete_document(provider.as_ref(), &request, &cancel));
                 let _ = sender.send(result);
             });
-        match receiver.recv_timeout(Duration::from_secs(30)) {
-            Ok(Ok(summary)) if !summary.trim().is_empty() => Some(summary),
+        match receiver.recv_timeout(NOTES_WAIT) {
+            Ok(Ok(summary)) => Some(summary),
             Ok(Err(error)) => {
                 tracing::warn!(%error, "meeting summary failed");
                 None
             }
-            _ => None,
+            Err(_) => {
+                tracing::warn!("meeting summary took too long");
+                None
+            }
         }
     }
 
@@ -6074,8 +6096,10 @@ mod tests {
 
     #[test]
     fn ending_writes_notes_and_offers_the_follow_up_email() {
-        let (mut engine, incoming, events, _requests, directory) =
-            harness(CopilotSettings::default());
+        let (mut engine, incoming, events, requests, directory) = harness(CopilotSettings {
+            user_name: "Morgan".into(),
+            ..CopilotSettings::default()
+        });
         for (index, (speaker, text)) in [
             (Speaker::Them, "Can we start with a pilot?"),
             (Speaker::Me, "Yes, thirty days with ten seats."),
@@ -6117,6 +6141,87 @@ mod tests {
         assert!(matches!(events.last(), Some(CopilotEvent::Exit)));
         let notes = std::fs::read_to_string(&saved.0).unwrap();
         assert!(notes.contains("Hi Sam,"));
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.user.contains("My name is Morgan."))
+        );
+    }
+
+    #[test]
+    fn a_summary_cut_off_is_written_again_and_half_of_one_is_never_saved() {
+        struct CutOffNotes {
+            cuts: Arc<AtomicUsize>,
+        }
+        impl AnswerProvider for CutOffNotes {
+            fn stream(
+                &self,
+                _request: &AnswerRequest,
+                _cancel: &AtomicBool,
+                sink: &mut dyn FnMut(StreamEvent),
+            ) -> Result<(), String> {
+                let cut = self
+                    .cuts
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok();
+                if cut {
+                    sink(StreamEvent::Text("You cited commit".into()));
+                    sink(StreamEvent::CutOff);
+                } else {
+                    sink(StreamEvent::Text(
+                        "All of it.\n\n**Follow-up email**\nHi Sam,".into(),
+                    ));
+                }
+                sink(StreamEvent::Done);
+                Ok(())
+            }
+        }
+        for (cuts, email) in [(1, Some("Hi Sam,")), (2, None)] {
+            let (mut engine, incoming, events, _requests, _directory) = harness(CopilotSettings {
+                auto_answer: false,
+                live_insights: false,
+                ..CopilotSettings::default()
+            });
+            let cuts = Arc::new(AtomicUsize::new(cuts));
+            engine.services.providers = Arc::new(move |_| {
+                Ok(Box::new(CutOffNotes {
+                    cuts: Arc::clone(&cuts),
+                }) as Box<dyn AnswerProvider>)
+            });
+            for (index, text) in ["Can we start small?", "Yes.", "Great."]
+                .into_iter()
+                .enumerate()
+            {
+                engine.publish(TranscriptLine {
+                    id: index as u64 + 1,
+                    speaker: Speaker::Them,
+                    text: text.into(),
+                    at_ms: index as u64 * 2_000,
+                    voice: None,
+                });
+            }
+            engine.notes_ready_wait = Duration::ZERO;
+            engine.finish(&incoming, true);
+            let events = events.lock().unwrap();
+            let (path, follow_up) = events
+                .iter()
+                .find_map(|event| match event {
+                    CopilotEvent::NotesSaved {
+                        path, follow_up, ..
+                    } => Some((path.clone(), follow_up.clone())),
+                    _ => None,
+                })
+                .expect("notes are saved");
+            assert_eq!(follow_up.as_deref(), email);
+            let notes = std::fs::read_to_string(path).unwrap();
+            assert!(!notes.contains("You cited commit"));
+            assert_eq!(notes.contains("All of it."), email.is_some());
+            assert!(notes.contains("Can we start small?"));
+        }
     }
 
     #[test]

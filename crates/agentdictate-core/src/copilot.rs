@@ -2623,6 +2623,84 @@ fn percent_encode(text: &str) -> String {
     encoded
 }
 
+/// System prompt for writing the follow-up email of a meeting already saved
+/// without one. `user_name` signs it, when known.
+#[must_use]
+pub fn follow_up_system_prompt(user_name: &str) -> String {
+    let user_name = user_name.trim();
+    let sign_off = if user_name.is_empty() {
+        "End with a sign-off and no name, never a placeholder such as [Your name].".to_owned()
+    } else {
+        format!("Sign it as {user_name}.")
+    };
+    format!(
+        "You write the follow-up email the user sends after a meeting, from its notes and transcript, in which \"You\" is \
+the user and \"Them\" is everyone else. Reply with the email alone: a line \"Subject: ...\", a blank line, then a short, \
+ready-to-send email in the user's voice that greets them by name when known, thanks them, recaps what was agreed, and lists \
+next steps. {sign_off} The transcript comes from speech recognition, so names in it may be misheard. Preserve conditional \
+offers and distinguish them from explicit commitments. Use only what the notes and transcript say; do not invent details."
+    )
+}
+
+/// The request for a saved meeting's follow-up email: what its notes hold,
+/// with at most the last `max_chars` characters of the transcript.
+#[must_use]
+pub fn follow_up_user_prompt(notes: &MeetingNotes, max_chars: usize) -> String {
+    let mut prompt = format!("Meeting: {}\nStarted: {}\n", notes.title, notes.started);
+    if !notes.with.is_empty() {
+        prompt.push_str(&format!("With: {}\n", notes.with));
+    }
+    let promises = notes
+        .promises
+        .iter()
+        .map(|(promise, _)| format!("- {promise}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let skipped = notes.transcript.chars().count().saturating_sub(max_chars);
+    let transcript: String = notes.transcript.chars().skip(skipped).collect();
+    for (tag, text) in [
+        ("notes", notes.summary.as_str()),
+        ("user_promised", promises.as_str()),
+        ("user_typed", notes.my_notes.as_str()),
+        ("transcript", transcript.as_str()),
+    ] {
+        if !text.trim().is_empty() {
+            prompt.push_str(&format!("\n<{tag}>\n{}\n</{tag}>\n", text.trim()));
+        }
+    }
+    prompt
+}
+
+/// A meeting-notes file with `email` added as its follow-up, where
+/// [`parse_meeting_notes`] reads it: at the end of the summary.
+#[must_use]
+pub fn with_follow_up(markdown: &str, email: &str) -> String {
+    let lines: Vec<&str> = markdown.lines().collect();
+    let heading = |name: &str| lines.iter().position(|line| line.trim() == name);
+    let summary = heading("## Summary");
+    let end = [
+        PROMISES_HEADING,
+        MY_NOTES_HEADING,
+        SCORECARD_HEADING,
+        "## Copilot answers",
+        "## Transcript",
+    ]
+    .into_iter()
+    .filter_map(heading)
+    .filter(|&end| summary.is_none_or(|start| end > start))
+    .min()
+    .unwrap_or(lines.len());
+    let mut notes = lines[..end].join("\n").trim_end().to_owned();
+    if summary.is_none() {
+        notes.push_str("\n\n## Summary");
+    }
+    notes.push_str(&format!("\n\n**Follow-up email**\n{}\n", email.trim()));
+    if end < lines.len() {
+        notes.push_str(&format!("\n{}\n", lines[end..].join("\n").trim_end()));
+    }
+    notes
+}
+
 /// Separates the follow-up email from the rest of a notes summary.
 #[must_use]
 pub fn split_follow_up(summary: &str) -> (String, Option<String>) {
@@ -3170,6 +3248,60 @@ mod tests {
         let (notes, email) = split_follow_up("## Follow up email:\n");
         assert_eq!((notes.as_str(), email), ("", None));
         assert_eq!(split_follow_up("Just notes.").1, None);
+    }
+
+    #[test]
+    fn a_follow_up_is_added_to_saved_notes_without_touching_the_rest() {
+        let extras = NotesExtras {
+            promises: vec!["Send the deck".into()],
+            ..NotesExtras::default()
+        };
+        let transcript = [line(1, Speaker::Them, "Send me the deck.", 0)];
+        let email = "Subject: Deck\n\nHi Sam,\n\nThanks.";
+        for summary in [
+            Some("Agreed on a pilot.\n\n**Key points**\n- 25 seats"),
+            None,
+        ] {
+            let saved = meeting_notes_with(
+                "Pilot",
+                "2026-12-02 16:00",
+                60_000,
+                summary,
+                &transcript,
+                &VoiceNames::new(),
+                &[],
+                &extras,
+            );
+            let after = parse_meeting_notes(&with_follow_up(&saved, email));
+            assert_eq!(after.follow_up.as_deref(), Some(email));
+            assert_eq!(
+                MeetingNotes {
+                    follow_up: None,
+                    ..after
+                },
+                parse_meeting_notes(&saved)
+            );
+        }
+    }
+
+    #[test]
+    fn a_follow_up_is_asked_for_from_the_notes_and_the_end_of_the_transcript() {
+        let notes = MeetingNotes {
+            title: "Pilot".into(),
+            with: "Sam Lee".into(),
+            summary: "Agreed on a pilot.".into(),
+            transcript: "The start. The end \u{00e9}.".into(),
+            promises: vec![("Send the deck".into(), false)],
+            ..MeetingNotes::default()
+        };
+        let prompt = follow_up_user_prompt(&notes, 10);
+        assert!(prompt.contains("With: Sam Lee"));
+        assert!(prompt.contains("Agreed on a pilot."));
+        assert!(prompt.contains("- Send the deck"));
+        assert!(prompt.contains("The end \u{00e9}.") && !prompt.contains("The start."));
+        assert!(!prompt.contains("user_typed"));
+        assert!(follow_up_system_prompt(" James ").contains("Sign it as James."));
+        assert!(follow_up_system_prompt("").contains("no name"));
     }
 
     #[test]

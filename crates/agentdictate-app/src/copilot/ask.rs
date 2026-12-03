@@ -116,15 +116,11 @@ pub(crate) fn answer_from(
     Ok(text.to_owned())
 }
 
-/// Answers a question with the user's own engine and saved settings.
+/// The user's saved settings, and their own engine set to its fast model.
 #[cfg(windows)]
-pub(crate) fn answer(
+pub(crate) fn fast_engine(
     config_file: &Path,
-    knowledge_dir: &Path,
-    meetings_dir: &Path,
-    question: &str,
-    source: Source,
-) -> Result<String, String> {
+) -> Result<(CopilotSettings, Box<dyn AnswerProvider>), String> {
     use crate::codex_subscription::ChatGptCredentials;
 
     let settings = super::store::load(&super::store::settings_path(config_file));
@@ -135,6 +131,19 @@ pub(crate) fn answer(
     let mut fast = settings.clone();
     fast.set_answer_model(settings.fast_model());
     let provider = super::providers::provider_for(&fast, &chatgpt, &dictation_key, &[])?;
+    Ok((settings, provider))
+}
+
+/// Answers a question with the user's own engine and saved settings.
+#[cfg(windows)]
+pub(crate) fn answer(
+    config_file: &Path,
+    knowledge_dir: &Path,
+    meetings_dir: &Path,
+    question: &str,
+    source: Source,
+) -> Result<String, String> {
+    let (settings, provider) = fast_engine(config_file)?;
     let knowledge = match source {
         Source::Meetings => Knowledge::load(Path::new(""), Some(meetings_dir)),
         Source::Documents => Knowledge::load(knowledge_dir, None),

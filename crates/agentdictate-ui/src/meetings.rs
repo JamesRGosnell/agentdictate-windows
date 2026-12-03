@@ -158,6 +158,13 @@ impl MeetingDetailViewModel {
         }
     }
 
+    /// Whether an email can be written for this meeting: it has none yet,
+    /// and something was said in it.
+    #[must_use]
+    pub fn can_write_email(&self) -> bool {
+        self.follow_up.is_none() && self.transcript.contains("**[")
+    }
+
     /// The meeting without its transcript, as Markdown to paste into a
     /// document, a CRM, or a chat.
     #[must_use]

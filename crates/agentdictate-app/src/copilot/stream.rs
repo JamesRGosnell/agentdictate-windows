@@ -15,6 +15,9 @@ pub(crate) enum StreamEvent {
     Text(String),
     Searching(String),
     Source(AnswerSource),
+    /// The reply ended before the model finished it, at a length limit or
+    /// because the connection closed; the text so far is only its start.
+    CutOff,
     Done,
     Error(String),
 }
@@ -149,7 +152,7 @@ pub(crate) fn parse_responses_event(value: &Value) -> Vec<StreamEvent> {
             }
             vec![StreamEvent::Done]
         }
-        "response.incomplete" => vec![StreamEvent::Done],
+        "response.incomplete" => vec![StreamEvent::CutOff, StreamEvent::Done],
         "response.failed" | "error" => vec![StreamEvent::Error(error_message(value))],
         _ => Vec::new(),
     }
@@ -248,6 +251,7 @@ impl AnthropicStream {
                 Some("refusal") => vec![StreamEvent::Error(
                     "The model declined to answer this request.".to_owned(),
                 )],
+                Some("max_tokens" | "model_context_window_exceeded") => vec![StreamEvent::CutOff],
                 _ => Vec::new(),
             },
             "message_stop" => vec![StreamEvent::Done],
@@ -272,8 +276,9 @@ impl ClaudeCodeStream {
                     self.inner
                         .parse(event)
                         .into_iter()
-                        // The CLI reports the turn's end with a result line.
-                        .filter(|event| *event != StreamEvent::Done)
+                        // The CLI continues a reply cut off at its limit, and
+                        // reports the turn's end with a result line.
+                        .filter(|event| !matches!(event, StreamEvent::CutOff | StreamEvent::Done))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -377,6 +382,27 @@ mod tests {
                 &json!({"type":"response.failed","response":{"error":{"message":"bad model"}}})
             ),
             vec![StreamEvent::Error("bad model".into())]
+        );
+        assert_eq!(
+            parse_responses_event(
+                &json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}})
+            ),
+            vec![StreamEvent::CutOff, StreamEvent::Done]
+        );
+    }
+
+    #[test]
+    fn a_claude_reply_stopped_at_its_limit_is_cut_off() {
+        let limit = json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}});
+        let finished = json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}});
+        let mut stream = AnthropicStream::default();
+        assert_eq!(stream.parse(&limit), vec![StreamEvent::CutOff]);
+        assert!(stream.parse(&finished).is_empty());
+        // Claude Code carries on by itself after reaching a limit.
+        let mut cli = ClaudeCodeStream::default();
+        assert!(
+            cli.parse(&json!({"type":"stream_event","event":limit}))
+                .is_empty()
         );
     }
 

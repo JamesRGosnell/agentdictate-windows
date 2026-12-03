@@ -166,6 +166,7 @@ pub(crate) fn run(speech: Option<&Path>, latency: bool) -> anyhow::Result<usize>
             let searches = Mutex::new(Vec::new());
             let sources = Mutex::new(Vec::new());
             let mut text = String::new();
+            let mut cut_off = false;
             let cancel = AtomicBool::new(false);
             let result = provider.stream(request, &cancel, &mut |event| match event {
                 StreamEvent::Text(delta) => {
@@ -177,9 +178,14 @@ pub(crate) fn run(speech: Option<&Path>, latency: bool) -> anyhow::Result<usize>
                 }
                 StreamEvent::Searching(query) => searches.lock().unwrap().push(query),
                 StreamEvent::Source(source) => sources.lock().unwrap().push(source.url),
+                StreamEvent::CutOff => cut_off = true,
                 StreamEvent::Done | StreamEvent::Error(_) => {}
             });
             match result {
+                Ok(()) if cut_off => {
+                    report.fail(label, "the answer was cut off");
+                    None
+                }
                 Ok(()) if !text.trim().is_empty() => {
                     report.pass(
                         label,
@@ -1164,14 +1170,19 @@ fn timed(
     let mut first = None;
     let mut searches = 0;
     let mut text = String::new();
+    let mut cut_off = false;
     provider.stream(request, &cancel, &mut |event| match event {
         StreamEvent::Text(delta) => {
             first.get_or_insert_with(|| started.elapsed().as_millis());
             text.push_str(&delta);
         }
         StreamEvent::Searching(_) => searches += 1,
+        StreamEvent::CutOff => cut_off = true,
         _ => {}
     })?;
+    if cut_off {
+        return Err("the reply was cut off".to_owned());
+    }
     Ok(Timed {
         first_ms: first,
         total_ms: started.elapsed().as_millis(),
@@ -1889,7 +1900,7 @@ pub(crate) fn notes_bakeoff(models: &[String]) -> anyhow::Result<usize> {
             model: id.to_owned(),
             effort: CopilotEffort::Low,
             web_search: false,
-            max_output_tokens: 2048,
+            max_output_tokens: providers::DOCUMENT_MAX_TOKENS,
             cache_key: uuid::Uuid::new_v4().to_string(),
         };
         let label = format!("notes {model}");
@@ -1906,7 +1917,7 @@ pub(crate) fn notes_bakeoff(models: &[String]) -> anyhow::Result<usize> {
                     problems.push("no email subject");
                 }
                 if run.total_ms > 30_000 {
-                    problems.push("over the 30 s wrap-up limit");
+                    problems.push("over 30 s");
                 }
                 let detail = format!(
                     "first {} ms, done {} ms, {} chars: {}",

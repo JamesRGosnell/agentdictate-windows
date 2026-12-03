@@ -37,6 +37,7 @@ pub(crate) struct AnswerRequest {
     pub model: String,
     pub effort: CopilotEffort,
     pub web_search: bool,
+    /// Longest reply, not counting what the model thinks before writing it.
     pub max_output_tokens: u32,
     /// Stable per-session key that lets backends reuse cached prefixes.
     pub cache_key: String,
@@ -616,6 +617,9 @@ fn pump_sse(
             }
         };
         let Some(message) = message.map_err(|error| format!("Stream interrupted: {error}"))? else {
+            // Every service says when a reply is finished; this one just
+            // stopped.
+            sink(StreamEvent::CutOff);
             sink(StreamEvent::Done);
             return Ok(());
         };
@@ -849,7 +853,19 @@ fn anthropic_search_tool(_model: &str) -> Value {
     json!({"type": "web_search_20250305", "name": "web_search", "max_uses": 3})
 }
 
+/// Room for Claude to think in. Its `max_tokens` covers thinking as well as
+/// the reply, so a limit meant for the reply alone can be used up before the
+/// reply is written. Only what is used is billed.
+const ANTHROPIC_THINKING_TOKENS: u32 = 16_000;
+
 fn anthropic_body(request: &AnswerRequest, full: bool) -> Value {
+    let thinking = full
+        .then(|| thinking_off(&request.model, request.effort))
+        .flatten();
+    let max_tokens = match thinking {
+        Some(_) => request.max_output_tokens,
+        None => request.max_output_tokens + ANTHROPIC_THINKING_TOKENS,
+    };
     let mut content = Vec::new();
     if let Some(image) = &request.image_jpeg {
         content.push(json!({
@@ -860,7 +876,7 @@ fn anthropic_body(request: &AnswerRequest, full: bool) -> Value {
     content.push(json!({"type": "text", "text": request.user}));
     let mut body = json!({
         "model": request.model,
-        "max_tokens": request.max_output_tokens,
+        "max_tokens": max_tokens,
         "stream": true,
         "system": [{"type": "text", "text": request.system, "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": content}],
@@ -870,7 +886,7 @@ fn anthropic_body(request: &AnswerRequest, full: bool) -> Value {
     }
     if full {
         body["output_config"] = json!({"effort": request.effort.at_least_low().as_str()});
-        if let Some(thinking) = thinking_off(&request.model, request.effort) {
+        if let Some(thinking) = thinking {
             body["thinking"] = thinking;
         }
         if supports_server_fallback(&request.model) {
@@ -1209,19 +1225,54 @@ pub(crate) fn openrouter_provider(key: &str) -> Box<dyn AnswerProvider> {
 /// The prefix of an OpenRouter API key.
 pub(crate) const OPENROUTER_KEY_PREFIX: &str = "sk-or-";
 
-/// Collects a whole non-interactive answer (insights, notes).
+/// Collects a whole non-interactive answer (insights, notes). One that was
+/// cut off is an error: half of it is never passed on as all of it.
 pub(crate) fn complete(
     provider: &dyn AnswerProvider,
     request: &AnswerRequest,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     let mut text = String::new();
-    provider.stream(request, cancel, &mut |event| {
-        if let StreamEvent::Text(delta) = event {
-            text.push_str(&delta);
-        }
+    let mut cut_off = false;
+    provider.stream(request, cancel, &mut |event| match event {
+        StreamEvent::Text(delta) => text.push_str(&delta),
+        StreamEvent::CutOff => cut_off = true,
+        _ => {}
     })?;
+    if cut_off {
+        return Err(format!(
+            "The reply was cut off after {} characters.",
+            text.chars().count()
+        ));
+    }
     Ok(text)
+}
+
+/// Longest meeting notes or follow-up email: far more than either needs, so
+/// the limit only stops a reply that would never end.
+pub(crate) const DOCUMENT_MAX_TOKENS: u32 = 32_000;
+
+/// Collects a document the user keeps, such as meeting notes. When the first
+/// reply fails, is cut off, or is empty, it is asked for once more without
+/// reasoning, which leaves the whole reply for the document.
+pub(crate) fn complete_document(
+    provider: &dyn AnswerProvider,
+    request: &AnswerRequest,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let written = |request: &AnswerRequest| {
+        let text = complete(provider, request, cancel)?;
+        if text.trim().is_empty() {
+            return Err("The model returned nothing.".to_owned());
+        }
+        Ok(text)
+    };
+    written(request).or_else(|error| {
+        tracing::warn!(%error, "a document was not finished; asking once more");
+        let mut again = request.clone();
+        again.effort = CopilotEffort::None;
+        written(&again)
+    })
 }
 
 #[cfg(test)]
@@ -1277,6 +1328,88 @@ mod tests {
         // Full answers keep thinking.
         request.effort = CopilotEffort::Low;
         assert!(thinking(&request).is_null());
+    }
+
+    #[test]
+    fn claude_gets_room_to_think_on_top_of_the_reply() {
+        let mut request = request();
+        request.model = "claude-haiku-5-5".into();
+        request.max_output_tokens = 800;
+        assert_eq!(anthropic_body(&request, true)["max_tokens"], 16_800);
+        // The plain retry leaves thinking at its default, which is on.
+        request.effort = CopilotEffort::None;
+        assert_eq!(anthropic_body(&request, false)["max_tokens"], 16_800);
+        // Without thinking, the limit is the reply's own.
+        assert_eq!(anthropic_body(&request, true)["max_tokens"], 800);
+    }
+
+    /// Gives each request the next of its scripted replies.
+    struct Replies {
+        replies: std::sync::Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
+        efforts: std::sync::Mutex<Vec<CopilotEffort>>,
+    }
+
+    impl Replies {
+        fn new(replies: impl IntoIterator<Item = Vec<StreamEvent>>) -> Self {
+            Self {
+                replies: std::sync::Mutex::new(replies.into_iter().collect()),
+                efforts: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl AnswerProvider for Replies {
+        fn stream(
+            &self,
+            request: &AnswerRequest,
+            _cancel: &AtomicBool,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<(), String> {
+            self.efforts.lock().unwrap().push(request.effort);
+            let reply = self.replies.lock().unwrap().pop_front();
+            for event in reply.ok_or("no reply left")? {
+                sink(event);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_document_cut_off_is_written_again_without_reasoning() {
+        let half = || {
+            vec![
+                StreamEvent::Text("Agreed on a pi".into()),
+                StreamEvent::CutOff,
+                StreamEvent::Done,
+            ]
+        };
+        let whole = vec![
+            StreamEvent::Text("Agreed on a pilot.".into()),
+            StreamEvent::Done,
+        ];
+        let cancel = AtomicBool::new(false);
+        let provider = Replies::new([half(), whole]);
+        assert_eq!(
+            complete_document(&provider, &request(), &cancel).unwrap(),
+            "Agreed on a pilot."
+        );
+        assert_eq!(
+            *provider.efforts.lock().unwrap(),
+            [CopilotEffort::Low, CopilotEffort::None]
+        );
+        // Cut off twice, nothing is passed on as if it were whole.
+        let provider = Replies::new([half(), half()]);
+        let error = complete_document(&provider, &request(), &cancel).unwrap_err();
+        assert!(error.contains("cut off"), "{error}");
+        // An empty reply is asked for again too.
+        let provider = Replies::new([
+            vec![StreamEvent::Done],
+            vec![StreamEvent::Text("Notes".into())],
+        ]);
+        assert_eq!(
+            complete_document(&provider, &request(), &cancel).unwrap(),
+            "Notes"
+        );
     }
 
     #[test]

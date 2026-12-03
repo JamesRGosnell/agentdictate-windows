@@ -150,6 +150,23 @@ impl SettingsShell {
         self.workspace_actions.done_feedback = None;
     }
 
+    /// Emits an action that takes a while, showing `progress` until it ends
+    /// and `done` once it succeeds.
+    pub(super) fn emit_workspace_action_while(
+        &mut self,
+        action: WorkspaceAction,
+        progress: String,
+        done: String,
+        cx: &mut Context<Self>,
+    ) {
+        let was_busy = self.workspace_actions.in_flight;
+        self.emit_workspace_action_then(action, done, cx);
+        // An action that was turned away has already said why.
+        if !was_busy && self.workspace_actions.in_flight {
+            self.set_route_feedback(progress);
+        }
+    }
+
     pub(super) fn request_destructive_action(
         &mut self,
         action: WorkspaceAction,

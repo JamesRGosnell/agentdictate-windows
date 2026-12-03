@@ -183,13 +183,17 @@ does not reach other apps, including chat apps that use it to send.
   the clipboard to paste in; press **Done** when you are finished. Press **✕** again while the
   notes are being written to close as soon as they are saved. Notes, with the
   copilot's answers and the transcript, are saved in
-  `%LOCALAPPDATA%\AgentDictate\meetings`.
+  `%LOCALAPPDATA%\AgentDictate\meetings`. A summary that comes back cut off is
+  asked for once more; if that fails too, the notes keep the transcript without
+  a summary, never half of one.
 - **Meetings.** Every saved meeting is listed, newest first, on the
   **Meetings** page of the AgentDictate window; the tray's **Meeting notes**
   opens it, and the **Overview** shows the latest three. Search finds meetings
   by every word you type, across titles, people, summaries, and transcripts.
   Open a meeting to read its summary and transcript, draft or copy its
-  follow-up email, or delete it: **Delete**, then **Confirm delete**, moves its
+  follow-up email, or delete it. A meeting saved without an email has
+  **Write email** instead, which writes one from its notes and transcript and
+  saves it with them. **Delete**, then **Confirm delete**, moves its
   notes to the Recycle Bin, where they can be restored. Type a question in the
   search box and press <kbd>Enter</kbd> or **Ask** to have it answered from
   every saved meeting, with the meeting each fact comes from. **You still

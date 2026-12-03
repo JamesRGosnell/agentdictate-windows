@@ -61,6 +61,8 @@ pub enum WorkspaceError {
     MeetingsUnavailable(std::io::Error),
     #[error("{0}")]
     MeetingsAsk(String),
+    #[error("the email was not written. {0}")]
+    MeetingsEmail(String),
     #[error(transparent)]
     DeliveryFocus(#[from] agentdictate_runtime::ExternalError),
     #[error("daemon returned unrelated data for a history request")]
@@ -77,11 +79,16 @@ type NoteRemover = fn(&std::path::Path) -> std::io::Result<()>;
 /// Answers a question from the notes of every saved meeting.
 pub type MeetingsAsker = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
+/// Writes the follow-up email of a saved meeting from its notes.
+pub type MeetingEmailWriter =
+    Arc<dyn Fn(&agentdictate_core::MeetingNotes) -> Result<String, String> + Send + Sync>;
+
 pub struct WorkspaceClient {
     runtime_directory: PathBuf,
     meetings_dir: Option<PathBuf>,
     remove_note: NoteRemover,
     asker: Option<MeetingsAsker>,
+    email_writer: Option<MeetingEmailWriter>,
     next_request_id: AtomicU64,
     request_gate: Mutex<()>,
     state: Mutex<WorkspaceClientState>,
@@ -103,6 +110,7 @@ impl WorkspaceClient {
             meetings_dir: None,
             remove_note: crate::meetings::recycle,
             asker: None,
+            email_writer: None,
             next_request_id: AtomicU64::new(10_000),
             request_gate: Mutex::new(()),
             state: Mutex::new(WorkspaceClientState {
@@ -125,10 +133,14 @@ impl WorkspaceClient {
         self
     }
 
-    /// Lets the Meetings page ask questions across the saved meetings, with
-    /// the copilot's own engine and settings.
+    /// Lets the Meetings page ask questions across the saved meetings, and
+    /// write their emails, with the copilot's own engine and settings.
     #[must_use]
     pub fn with_copilot(mut self, paths: crate::AppPaths) -> Self {
+        let email_paths = paths.clone();
+        self.email_writer = Some(Arc::new(move |notes| {
+            crate::copilot::write_follow_up(&email_paths, notes)
+        }));
         self.asker = Some(Arc::new(move |question| {
             crate::copilot::ask_meetings(&paths, question)
         }));
@@ -139,6 +151,13 @@ impl WorkspaceClient {
     #[must_use]
     pub fn with_meetings_asker(mut self, asker: MeetingsAsker) -> Self {
         self.asker = Some(asker);
+        self
+    }
+
+    /// Writes saved meetings' missing emails with `writer`.
+    #[must_use]
+    pub fn with_meeting_email_writer(mut self, writer: MeetingEmailWriter) -> Self {
+        self.email_writer = Some(writer);
         self
     }
 
@@ -158,6 +177,23 @@ impl WorkspaceClient {
             .lock()
             .map_err(|_| WorkspaceError::StateUnavailable)?;
         state.meetings.notes = notes;
+        Ok(())
+    }
+
+    /// Shows a meeting's notes file as it now is, in the list and, when it
+    /// is the one open, on the page.
+    fn reread_meeting(&self, folder: &std::path::Path, id: &str) -> Result<(), WorkspaceError> {
+        self.rescan_meetings()?;
+        let detail = crate::meetings::open(folder, id);
+        let mut state = self.lock_state()?;
+        if state
+            .meetings
+            .selected
+            .as_ref()
+            .is_some_and(|selected| selected.id == id)
+        {
+            state.meetings.selected = detail;
+        }
         Ok(())
     }
 
@@ -216,17 +252,23 @@ impl WorkspaceClient {
                 let folder = folder.ok_or(WorkspaceError::MeetingNotFound)?;
                 crate::meetings::set_promise(&folder, &id, index, done)
                     .map_err(WorkspaceError::MeetingsUnavailable)?;
-                self.rescan_meetings()?;
-                let detail = crate::meetings::open(&folder, &id);
-                let mut state = self.lock_state()?;
-                if state
-                    .meetings
-                    .selected
-                    .as_ref()
-                    .is_some_and(|selected| selected.id == id)
-                {
-                    state.meetings.selected = detail;
+                self.reread_meeting(&folder, &id)?;
+            }
+            WorkspaceAction::WriteMeetingEmail { id } => {
+                let folder = folder.ok_or(WorkspaceError::MeetingNotFound)?;
+                let notes =
+                    crate::meetings::read(&folder, &id).ok_or(WorkspaceError::MeetingNotFound)?;
+                if notes.follow_up.is_none() {
+                    let writer = self.email_writer.as_ref().ok_or_else(|| {
+                        WorkspaceError::MeetingsEmail(
+                            "Writing emails is not available here.".to_owned(),
+                        )
+                    })?;
+                    let email = writer(&notes).map_err(WorkspaceError::MeetingsEmail)?;
+                    crate::meetings::add_follow_up(&folder, &id, &email)
+                        .map_err(WorkspaceError::MeetingsUnavailable)?;
                 }
+                self.reread_meeting(&folder, &id)?;
             }
             WorkspaceAction::DeleteMeeting { id } => {
                 let file = folder
@@ -276,6 +318,7 @@ impl WorkspaceClient {
                 | WorkspaceAction::OpenMeetingsFolder
                 | WorkspaceAction::OpenMeetingFile { .. }
                 | WorkspaceAction::DraftMeetingEmail { .. }
+                | WorkspaceAction::WriteMeetingEmail { .. }
                 | WorkspaceAction::DeleteMeeting { .. }
                 | WorkspaceAction::AskMeetings { .. }
                 | WorkspaceAction::SetMeetingPromise { .. }
@@ -405,6 +448,7 @@ impl WorkspaceClient {
             | WorkspaceAction::OpenMeetingsFolder
             | WorkspaceAction::OpenMeetingFile { .. }
             | WorkspaceAction::DraftMeetingEmail { .. }
+            | WorkspaceAction::WriteMeetingEmail { .. }
             | WorkspaceAction::DeleteMeeting { .. }
             | WorkspaceAction::AskMeetings { .. }
             | WorkspaceAction::SetMeetingPromise { .. } => {
@@ -926,6 +970,53 @@ mod tests {
             }),
             Err(WorkspaceError::MeetingNotFound)
         ));
+    }
+
+    #[test]
+    fn a_missing_email_is_written_into_the_notes_once() {
+        let folder = tempdir().unwrap();
+        let id = "2026-12-02 1600 Pilot.md".to_owned();
+        std::fs::write(
+            folder.path().join(&id),
+            "# Pilot\n\n## Summary\n\nAgreed on a pilot.\n\n## Transcript\n\n**[0:00] Them:** Hello\n",
+        )
+        .unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let client =
+            WorkspaceClient::new(folder.path().join("runtime"), WorkspaceSnapshot::default())
+                .with_meetings_dir(folder.path().to_path_buf());
+        client
+            .perform(WorkspaceAction::OpenMeeting { id: id.clone() })
+            .unwrap();
+        let write = WorkspaceAction::WriteMeetingEmail { id: id.clone() };
+        // A failure is reported and leaves the notes alone.
+        let before = std::fs::read_to_string(folder.path().join(&id)).unwrap();
+        let client = client
+            .with_meeting_email_writer(Arc::new(|_| Err("The reply was cut off.".to_owned())));
+        assert_eq!(
+            client.perform(write.clone()).unwrap_err().to_string(),
+            "the email was not written. The reply was cut off."
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.path().join(&id)).unwrap(),
+            before
+        );
+        let client = client.with_meeting_email_writer(Arc::new(move |notes| {
+            seen.lock().unwrap().push(notes.summary.clone());
+            Ok("Subject: Pilot\n\nHi Sam,".to_owned())
+        }));
+        for _ in 0..2 {
+            let view = client.perform(write.clone()).unwrap();
+            let detail = view.meetings.selected.unwrap();
+            assert_eq!(
+                detail.follow_up.as_deref(),
+                Some("Subject: Pilot\n\nHi Sam,")
+            );
+            assert_eq!(detail.summary, "Agreed on a pilot.");
+            assert!(detail.transcript.contains("Hello"));
+        }
+        assert_eq!(*asked.lock().unwrap(), ["Agreed on a pilot."]);
     }
 
     #[test]

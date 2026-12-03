@@ -1440,6 +1440,8 @@ fn an_opened_meeting_drafts_its_email_and_deletes_only_once_confirmed(cx: &mut T
         }),
     );
     let id = "2026-10-13 0900 Pilot planning.md".to_owned();
+    // With an email there is nothing left to write.
+    assert!(!harness.has("meetings-write-email-2026-10-13 0900 Pilot planning.md"));
     harness.click("meetings-draft-email-2026-10-13 0900 Pilot planning.md");
     assert!(harness.has("meetings-feedback"));
     harness.click("meetings-delete-2026-10-13 0900 Pilot planning.md");
@@ -1455,6 +1457,41 @@ fn an_opened_meeting_drafts_its_email_and_deletes_only_once_confirmed(cx: &mut T
             WorkspaceAction::DeleteMeeting { id },
         ]
     );
+}
+
+#[gpui::test]
+fn a_meeting_saved_without_an_email_offers_to_write_one(cx: &mut TestAppContext) {
+    let written = meetings_model(true).workspace;
+    let mut model = meetings_model(true);
+    model
+        .workspace
+        .meetings
+        .selected
+        .as_mut()
+        .unwrap()
+        .follow_up = None;
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&actions);
+    let mut harness = Harness::open_model_with_actions(
+        cx,
+        size(px(1_100.), px(780.)),
+        model,
+        Arc::new(move |action| {
+            captured.lock().unwrap().push(action);
+            Ok(written.clone())
+        }),
+    );
+    let id = "2026-10-13 0900 Pilot planning.md".to_owned();
+    let write = "meetings-write-email-2026-10-13 0900 Pilot planning.md";
+    let draft = "meetings-draft-email-2026-10-13 0900 Pilot planning.md";
+    assert!(!harness.has(draft));
+    harness.click(write);
+    assert_eq!(
+        actions.lock().unwrap().as_slice(),
+        [WorkspaceAction::WriteMeetingEmail { id }]
+    );
+    assert!(harness.has("meetings-feedback"));
+    assert!(harness.has(draft));
 }
 
 #[gpui::test]

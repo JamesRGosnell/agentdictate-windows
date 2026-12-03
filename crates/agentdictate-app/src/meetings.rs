@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use agentdictate_core::{EmailDraft, parse_meeting_notes};
+use agentdictate_core::{EmailDraft, MeetingNotes, parse_meeting_notes, with_follow_up};
 use agentdictate_ui::{MeetingDetailViewModel, MeetingNoteViewModel};
 
 /// Saved meetings, newest first. Notes files start with their date and time,
@@ -46,6 +46,24 @@ pub(crate) fn email_draft(folder: &Path, id: &str) -> Option<EmailDraft> {
     let notes = parse_meeting_notes(&std::fs::read_to_string(note_path(folder, id)?).ok()?);
     let email = notes.follow_up?;
     Some(EmailDraft::from_follow_up(&email, &notes.title))
+}
+
+/// One saved meeting's notes as parsed, or `None` when the file is gone.
+pub(crate) fn read(folder: &Path, id: &str) -> Option<MeetingNotes> {
+    let markdown = std::fs::read_to_string(note_path(folder, id)?).ok()?;
+    Some(parse_meeting_notes(&markdown))
+}
+
+/// Adds a follow-up email to a saved meeting's notes file. The file is read
+/// again here, as it may have changed while the email was written.
+pub(crate) fn add_follow_up(folder: &Path, id: &str, email: &str) -> std::io::Result<()> {
+    let path = note_path(folder, id)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such meeting"))?;
+    let markdown = std::fs::read_to_string(&path)?;
+    if parse_meeting_notes(&markdown).follow_up.is_some() {
+        return Ok(());
+    }
+    std::fs::write(path, with_follow_up(&markdown, email))
 }
 
 /// Ticks or unticks the `index`th thing the user promised in a meeting, in

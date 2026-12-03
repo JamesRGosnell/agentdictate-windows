@@ -531,6 +531,10 @@ fn detail_view(
         id: detail.id.clone(),
     };
     let draft_email_selector = draft_email.selector();
+    let write_email = WorkspaceAction::WriteMeetingEmail {
+        id: detail.id.clone(),
+    };
+    let write_email_selector = write_email.selector();
     let delete = WorkspaceAction::DeleteMeeting {
         id: detail.id.clone(),
     };
@@ -594,6 +598,24 @@ fn detail_view(
                                         "Opened a draft in your mail app; paste the email from your clipboard."
                                             .to_owned()
                                     },
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(detail.can_write_email(), |row| {
+                    row.child(
+                        action_button(SharedString::from(write_email_selector.clone()))
+                            .debug_selector(move || write_email_selector)
+                            .small()
+                            .label("Write email")
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.emit_workspace_action_while(
+                                    write_email.clone(),
+                                    "Writing the follow-up email\u{2026}".to_owned(),
+                                    "Email written. Read it below, then click Draft email to open it in your mail app."
+                                        .to_owned(),
                                     cx,
                                 );
                                 cx.notify();

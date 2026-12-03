@@ -58,6 +58,11 @@ pub enum WorkspaceAction {
     DraftMeetingEmail {
         id: String,
     },
+    /// Writes the follow-up email of a meeting saved without one, into its
+    /// notes.
+    WriteMeetingEmail {
+        id: String,
+    },
     /// Moves a saved meeting's notes to the Recycle Bin.
     DeleteMeeting {
         id: String,
@@ -95,6 +100,7 @@ impl WorkspaceAction {
             Self::OpenMeetingsFolder => "meetings-open-folder".to_owned(),
             Self::OpenMeetingFile { id } => format!("meetings-open-file-{id}"),
             Self::DraftMeetingEmail { id } => format!("meetings-draft-email-{id}"),
+            Self::WriteMeetingEmail { id } => format!("meetings-write-email-{id}"),
             Self::DeleteMeeting { id } => format!("meetings-delete-{id}"),
             Self::AskMeetings { .. } => "meetings-ask".to_owned(),
             Self::SetMeetingPromise { id, index, .. } => format!("meetings-promise-{id}-{index}"),

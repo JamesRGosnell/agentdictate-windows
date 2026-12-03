@@ -17,6 +17,7 @@ mod calendar;
 #[cfg(windows)]
 mod check;
 mod engine;
+mod follow_up;
 mod journal;
 mod knowledge;
 mod live;
@@ -335,6 +336,24 @@ pub(crate) fn ask_meetings(paths: &crate::AppPaths, question: &str) -> Result<St
         question,
         ask::Source::Meetings,
     )
+}
+
+/// Writes the follow-up email of a saved meeting, for the Meetings page.
+#[cfg(windows)]
+pub(crate) fn write_follow_up(
+    paths: &crate::AppPaths,
+    notes: &agentdictate_core::MeetingNotes,
+) -> Result<String, String> {
+    let (settings, provider) = ask::fast_engine(&paths.config_file)?;
+    follow_up::write_from(provider.as_ref(), &settings, notes)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn write_follow_up(
+    _paths: &crate::AppPaths,
+    _notes: &agentdictate_core::MeetingNotes,
+) -> Result<String, String> {
+    Err("Writing emails is available on Windows.".into())
 }
 
 /// The OpenAI API key saved in the copilot's settings beside
