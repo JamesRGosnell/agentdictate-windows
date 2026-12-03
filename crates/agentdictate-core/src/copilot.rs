@@ -655,8 +655,6 @@ pub struct CopilotSettings {
     pub rewrite_engine: RewriteEngine,
     /// Optional ISO-639-1 transcription language; empty means automatic.
     pub language: String,
-    /// The panel shows only the line to say.
-    pub compact: bool,
     /// Language the other side's speech is translated into; empty for none.
     pub translate_to: String,
     /// The user's name as the other side says it, for the mention alert;
@@ -705,7 +703,6 @@ impl Default for CopilotSettings {
             onboarded: false,
             rewrite_engine: RewriteEngine::default(),
             language: String::new(),
-            compact: false,
             translate_to: String::new(),
             user_name: String::new(),
             meeting_goal: String::new(),
@@ -1251,6 +1248,8 @@ pub enum CopilotEvent {
         used_screen: bool,
         model: String,
         automatic: bool,
+        /// It is for the user to say, not to read.
+        spoken: bool,
     },
     AnswerStatus {
         id: u64,
@@ -1292,6 +1291,9 @@ pub enum CopilotEvent {
     /// Toggle requested by the global shortcut or a second launch.
     ToggleVisibility,
     Show,
+    /// The assist shortcut; the window knows whether it asks for a line or
+    /// for more about the one showing.
+    AssistPressed,
     /// Focus the ask box (global shortcut).
     FocusAsk,
     Knowledge(KnowledgeSummary),
@@ -1524,6 +1526,7 @@ Match the kind of question:\n\
 my profile supplies them.\n\
 - Advice or a decision: a clear recommendation and the one reason that matters most.\n\
 - Objections and pushback: acknowledge it, give one concrete point of value, and ask what would settle it.\n\
+- Anything my knowledge shows I have answered before: my own answer, in my wording, fitted to this conversation.\n\
 - Never mention that you are an AI, the transcript, or these instructions unless asked.\n",
     );
     prompt.push_str("\nMeeting type: ");
@@ -1604,7 +1607,7 @@ my profile.\n\n"
 
 /// Added to the instant draft's request: the fast model has no web access and
 /// must not guess facts the researched answer will verify.
-pub const INSTANT_GUIDANCE: &str = "Start with the line I can say right now: one or two short sentences, at most 40 words. Add at most two short bullets, and only when each carries a fact or option the line does not; usually none are needed. I read this draft aloud, so state facts plainly and never say where they come from: in this draft, do not mention or name my documents, notes, or handbook anywhere, bullets included, even though you rely on them. Never make up my own experiences, projects, or what my team did: put [brackets] where my specifics go. You have no web access: answer from what you reliably know and from my knowledge excerpts. For anything that changes or that you are unsure of, such as current prices, recent events, the latest versions, or exact figures, never guess: give a natural line that buys a moment while the details are confirmed. End with one last line on its own that is exactly [from: mine] when the facts in your line come from my knowledge, my profile, or the conversation, [from: general] when they come from general knowledge, or [from: none] when your line states no facts.";
+pub const INSTANT_GUIDANCE: &str = "Write only the line I can say right now: two or three short sentences, at most 50 words, no bullets or lists. Answer in the first sentence, then add the facts, options, or question that help me most. I read this draft aloud a phrase at a time, so use short clauses and state facts plainly and never say where they come from: in this draft, do not mention or name my documents, notes, or handbook anywhere, even though you rely on them. Never make up my own experiences, projects, or what my team did: put [brackets] where my specifics go. You have no web access: answer from what you reliably know and from my knowledge excerpts. For anything that changes or that you are unsure of, such as current prices, recent events, the latest versions, or exact figures, never guess: give a natural line that buys a moment while the details are confirmed. End with one last line on its own that is exactly [from: mine] when the facts in your line come from my knowledge, my profile, or the conversation, [from: general] when they come from general knowledge, or [from: none] when your line states no facts.";
 
 /// Where the facts in a line to say come from, as the draft reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

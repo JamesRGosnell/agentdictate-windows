@@ -581,7 +581,7 @@ pub(super) fn section(
     // automatically (0) is "When to answer"; the dictation shortcut (4) and
     // opening when a meeting starts (8) are "Opens"; the microphone (6) is
     // "Don't transcribe my side" (13); system audio (7) is always on; and
-    // the compact panel (9) is switched from the bar.
+    // the compact panel (9) is gone.
     let toggles: [Option<Toggle>; 14] = [
         None,
         Some((
@@ -650,7 +650,7 @@ pub(super) fn section(
         _microphone,
         _system_audio,
         _auto_start,
-        _compact,
+        _compact_panel,
         live_insights,
         screen,
         past_meetings,

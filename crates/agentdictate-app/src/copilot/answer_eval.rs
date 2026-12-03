@@ -186,6 +186,8 @@ pub(crate) fn run(files: &[PathBuf], fresh: bool, samples: usize) -> anyhow::Res
     // A neutral user: the eval measures the prompts, not this machine's profile.
     let mut base = CopilotSettings {
         provider: user_settings.provider,
+        anthropic_api_key: user_settings.anthropic_api_key.clone(),
+        openai_api_key: user_settings.openai_api_key.clone(),
         ..CopilotSettings::default()
     };
     let draft_model = user_settings.fast_model();

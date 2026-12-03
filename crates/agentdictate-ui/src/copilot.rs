@@ -101,6 +101,26 @@ impl AnswerCardModel {
         }
     }
 
+    /// Whether research replaced the line to say.
+    #[must_use]
+    pub fn is_corrected(&self) -> bool {
+        self.status == AnswerStatus::Done
+            && !self.instant.trim().is_empty()
+            && matches!(researched_follow_up(&self.body), FollowUp::Correction(line) if !line.is_empty())
+    }
+
+    /// The line to follow on the bar: the draft written to be said, or the
+    /// correction that replaced it, once whole rather than word by word under
+    /// the user's eyes.
+    #[must_use]
+    pub fn script(&self) -> String {
+        if self.is_corrected() {
+            self.original_line()
+        } else {
+            self.instant.trim().to_owned()
+        }
+    }
+
     /// Whether the line to say is complete and can be rewritten.
     #[must_use]
     pub fn line_ready(&self) -> bool {
@@ -136,6 +156,8 @@ pub enum CopilotEffect {
     None,
     ToggleVisibility,
     Show,
+    /// The assist shortcut was pressed.
+    Assist,
     FocusAsk,
     ScrollTranscript,
     Exit,
@@ -322,6 +344,18 @@ impl CopilotViewModel {
         }
     }
 
+    /// How many words the other side has said.
+    #[must_use]
+    pub fn them_words(&self) -> usize {
+        self.transcript
+            .iter()
+            .filter(|line| line.speaker == Speaker::Them)
+            .map(|line| line.text.as_str())
+            .chain(std::iter::once(self.partial_them.as_str()))
+            .map(|text| text.split_whitespace().count())
+            .sum()
+    }
+
     #[must_use]
     pub fn latest_answer(&self) -> Option<&AnswerCardModel> {
         self.answers.last()
@@ -399,6 +433,7 @@ impl CopilotViewModel {
                 used_screen,
                 model,
                 automatic,
+                spoken: _,
             } => {
                 self.answers.push(AnswerCardModel {
                     id,
@@ -509,6 +544,7 @@ impl CopilotViewModel {
             CopilotEvent::Problem(problem) => self.problem = problem,
             CopilotEvent::ToggleVisibility => return CopilotEffect::ToggleVisibility,
             CopilotEvent::Show => return CopilotEffect::Show,
+            CopilotEvent::AssistPressed => return CopilotEffect::Assist,
             CopilotEvent::FocusAsk => return CopilotEffect::FocusAsk,
             CopilotEvent::Ending => self.ending = true,
             CopilotEvent::Knowledge(knowledge) => self.knowledge = knowledge,
@@ -667,6 +703,7 @@ mod tests {
             used_screen: true,
             model: "gpt-6.1-sol".into(),
             automatic: false,
+            spoken: true,
         });
         assert_eq!(
             view.latest_answer().unwrap().status_label().as_deref(),
@@ -721,6 +758,7 @@ mod tests {
             used_screen: false,
             model: "gpt-6-sol".into(),
             automatic: true,
+            spoken: true,
         });
         view.apply(CopilotEvent::InstantDelta {
             id: 3,

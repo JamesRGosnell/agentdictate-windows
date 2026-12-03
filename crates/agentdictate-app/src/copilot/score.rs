@@ -984,6 +984,7 @@ mod tests {
                     used_screen: false,
                     model: "gpt-6-sol".into(),
                     automatic: true,
+                    spoken: true,
                 },
             ),
             (
@@ -1016,6 +1017,7 @@ mod tests {
                     used_screen: false,
                     model: "gpt-6-sol".into(),
                     automatic: false,
+                    spoken: true,
                 },
             ),
         ];

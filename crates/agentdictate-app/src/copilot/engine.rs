@@ -1125,11 +1125,9 @@ impl Engine {
                 self.draft_confirmed_turn();
                 self.evaluate_turn();
             }
-            EngineMsg::Hotkey(HotkeyCommand::Assist) => {
-                // The shortcut works while the copilot is hidden.
-                (self.ui)(CopilotEvent::Show);
-                self.answer(AnswerKind::Quick(QuickAction::WhatToSay))
-            }
+            // The window answers with [`CopilotAction::Assist`] when the user
+            // wants a line, and shows itself if hidden.
+            EngineMsg::Hotkey(HotkeyCommand::Assist) => (self.ui)(CopilotEvent::AssistPressed),
             EngineMsg::Hotkey(HotkeyCommand::CatchUp) => {
                 (self.ui)(CopilotEvent::Show);
                 self.answer(AnswerKind::Quick(QuickAction::CatchUp))
@@ -1729,11 +1727,11 @@ impl Engine {
         lane.texts.retain(|tag, _| needed.contains(tag));
         for (early, start_ms, end_ms, text) in done {
             self.in_flight.fetch_sub(1, Ordering::AcqRel);
-            // The words are final now, or dropped as noise, echo or a repeat.
-            (self.ui)(CopilotEvent::PartialTranscript {
-                speaker,
-                text: String::new(),
-            });
+            // The last words often arrive only now. The line itself may wait,
+            // or be dropped as noise, echo or a repeat.
+            for text in [text.clone(), String::new()] {
+                (self.ui)(CopilotEvent::PartialTranscript { speaker, text });
+            }
             match early {
                 Some(id) => self.handle_early_transcribed(id, Ok(text)),
                 None => self.handle_transcribed(speaker, start_ms, end_ms, Ok(text)),
@@ -2942,6 +2940,10 @@ impl Engine {
             used_screen: use_screen,
             model: model.clone(),
             automatic,
+            spoken: matches!(
+                kind,
+                AnswerKind::Quick(QuickAction::WhatToSay) | AnswerKind::Detected { .. }
+            ),
         });
         let mut transcript = render_transcript(
             &self.transcript,

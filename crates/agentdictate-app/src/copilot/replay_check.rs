@@ -1,6 +1,6 @@
 //! `agentdictate copilot --replay <call.wav> [--upload] [--instant=<model>]`: plays a recorded
 //! call through a real copilot session with no window and reports how soon
-//! the transcript and automatic answers arrived.
+//! the transcript and automatic answers arrived, and what they said.
 //!
 //! The recording is the other side of the call. The session uses the saved
 //! answer engine and transcription, but saves no notes, writes no settings,
@@ -9,12 +9,13 @@
 //! turns streaming off to compare with transcribing at each pause.
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
-use agentdictate_core::{CopilotAction, CopilotEvent, Speaker};
+use agentdictate_core::{CopilotAction, CopilotEvent, Speaker, split_grounding};
 
 use super::{
     engine::{AudioControl, AudioSink, CallShot, Engine, EngineMsg, Platform},
@@ -126,6 +127,7 @@ fn report(events: &[(Instant, CopilotEvent)]) -> usize {
     let mut lags = Vec::new();
     let mut answers: Vec<(u64, Instant)> = Vec::new();
     let mut first_text = Vec::new();
+    let mut lines: BTreeMap<u64, String> = BTreeMap::new();
     for (at, event) in events {
         match event {
             CopilotEvent::Speaking {
@@ -166,6 +168,9 @@ fn report(events: &[(Instant, CopilotEvent)]) -> usize {
                 answers.push((*id, speech_ended.unwrap_or(*at)));
             }
             CopilotEvent::InstantDelta { id, .. } | CopilotEvent::AnswerDelta { id, .. } => {
+                if let CopilotEvent::InstantDelta { text, .. } = event {
+                    lines.entry(*id).or_default().push_str(text);
+                }
                 if let Some(index) = answers.iter().position(|(answer, _)| answer == id) {
                     let (_, ended) = answers.remove(index);
                     first_text.push(at.saturating_duration_since(ended));
@@ -178,6 +183,9 @@ fn report(events: &[(Instant, CopilotEvent)]) -> usize {
             CopilotEvent::Notice(notice) => println!("  notice: {notice}"),
             _ => {}
         }
+    }
+    for line in lines.values() {
+        println!("  line to say: {}", split_grounding(line).0);
     }
     let median = |values: &mut Vec<Duration>| {
         values.sort_unstable();

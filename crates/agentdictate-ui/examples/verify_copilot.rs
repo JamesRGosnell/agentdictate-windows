@@ -128,6 +128,7 @@ fn main() {
             used_screen: false,
             model: "gpt-6.1-sol".into(),
             automatic: false,
+            spoken: true,
         });
         feed(CopilotEvent::AnswerDelta {
             id: 1,
@@ -143,6 +144,7 @@ fn main() {
             used_screen: false,
             model: "gpt-6.1-sol".into(),
             automatic: true,
+            spoken: true,
         });
         feed(CopilotEvent::InstantDelta {
             id: 2,
@@ -344,6 +346,32 @@ fn main() {
                             )
                         });
                         view.update(cx, |view, cx| match state.as_str() {
+                            // The bar with a line the user is partway through.
+                            "prompting" => {
+                                let events = [
+                                    CopilotEvent::AnswerStarted {
+                                        id: 9,
+                                        title: "What should I say?".into(),
+                                        used_screen: true,
+                                        model: "claude-sonnet-5-5".into(),
+                                        automatic: false,
+                                        spoken: true,
+                                    },
+                                    CopilotEvent::InstantDelta {
+                                        id: 9,
+                                        text: "It's **$18 a seat each month** for a team your size, and the 30-day pilot is free. Most teams start with 25 people and add the rest once they see the time saved.
+[from: mine]".into(),
+                                    },
+                                    CopilotEvent::InstantFinished { id: 9 },
+                                    CopilotEvent::PartialTranscript {
+                                        speaker: Speaker::Me,
+                                        text: "It's $18 a seat each month".into(),
+                                    },
+                                ];
+                                for event in events {
+                                    view.apply(event, window, cx);
+                                }
+                            }
                             "settings" => view.show_settings(window, cx),
                             "transcript" => view.show_transcript(cx),
                             "naming" => {

@@ -65,7 +65,7 @@ or after 15 minutes in which no one speaks.
 
 | Shortcut | Action |
 | --- | --- |
-| <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | **Ask AI**: what should I say right now, using the conversation and your screen |
+| <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | **Ask AI**: what should I say right now, using the conversation and your screen. Press it again for everything behind the line |
 | <kbd>Ctrl</kbd> + <kbd>\\</kbd> | Show or hide the copilot |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Enter</kbd> | Type a question |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Backspace</kbd> | **Catch me up**: what the last two minutes covered and what is waiting on you |
@@ -81,6 +81,21 @@ does not reach other apps, including chat apps that use it to send.
 
 ## What you see
 
+- **The line to say, on the bar.** An answer you are meant to say does not open
+  the panel. The bar widens to show the phrase to say now and, under it, the
+  next one. Words fade as you say them and the next phrase moves up, whether
+  you read the line or put it your own way; when you say something else, it
+  waits. It moves with your voice as your microphone hears it, and the
+  transcript, which arrives a moment later, corrects it. The bar goes back to
+  its usual size when you finish, when the conversation moves on, or after 30
+  seconds in which you say none of it. **✕** puts the line away sooner. If
+  research then finds the line was wrong, it comes back marked **Corrected**.
+- **Everything behind it.** <kbd>Ctrl</kbd> + <kbd>Enter</kbd> again, or the
+  arrow on the bar, opens the panel with the researched answer, sources, and
+  rewrites. If they have said more since, the shortcut asks for a new line
+  instead. The panel otherwise opens only for what you ask to read, such as a
+  recap or a typed question, when no line could be drafted, and for every
+  answer when your side is not transcribed. An automatic answer joins it when it is already open.
 - **Instant and researched answers.** Every answer streams in two lanes. A fast
   model drafts a line you can say in about a second. Meanwhile the main model
   researches, using web search when needed, and streams a verified answer with
@@ -110,7 +125,7 @@ does not reach other apps, including chat apps that use it to send.
   nothing waits for the other side to stop talking, and the bar tints **Ask
   AI** to show the mode. Transcript, insights, and notes work the same in
   both.
-- **Live insights.** The current topic, a short summary, any unanswered
+- **Live insights.** In the panel: the current topic, a short summary, any unanswered
   question directed at you as a card you can click to answer, and suggested
   prompts. Insights also tell a conversation you take part in from a
   presentation or a video or podcast you are watching; in the latter two,
@@ -136,12 +151,9 @@ does not reach other apps, including chat apps that use it to send.
 - **Where a line comes from.** Under the line to say, a small mark reads
   **From your docs** when its facts come from your documents, profile, or the
   conversation, and **General knowledge** when they do not.
-- **Several answers at once.** A new answer no longer stops the one being
+- **Several answers at once.** In the panel, a new answer no longer stops the one being
   written: the earlier one keeps streaming just below it, so the first half of
   a two-part question is not lost.
-- **Compact panel.** The **−** button on the bar shows only the line to say,
-  and the copilot remembers it. **Show everything** brings the full
-  panel back.
 - **Goal and checklist.** Each meeting type has a short checklist (a sales
   call: their problem, budget, decision maker, timeline, next step). Type a
   **Goal for this meeting** in the in-call settings sheet, such as "get a second meeting, ask
@@ -150,7 +162,8 @@ does not reach other apps, including chat apps that use it to send.
 - **You promised.** When you commit to something ("I'll send that Friday"),
   it appears under **You promised** and is saved with the notes as a
   commitment you can tick off later.
-- **Alerts.** While you are only listening, the copilot alerts you when
+- **Alerts.** Shown alone under the bar, once any line you are saying is done.
+  While you are only listening, the copilot alerts you when
   someone says your name, with what was said in the 30 seconds before and
   **What should I say?**. Set **Your name** in settings; it defaults to your
   Windows account name. It also flags a figure you state that your own
@@ -206,8 +219,7 @@ does not reach other apps, including chat apps that use it to send.
   finished meeting is posted there as JSON (title, people, summary,
   commitments, notes, transcript), for a CRM, Notion, Zapier, or Make.
 
-The panel opens when there is something to show and collapses to the bar with
-the chevron. While collapsed, new answers reopen it.
+The chevron on the bar opens and closes the panel.
 
 ## Your knowledge
 

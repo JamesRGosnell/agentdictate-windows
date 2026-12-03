@@ -155,6 +155,18 @@ impl Harness {
         self.cx.run_until_parked();
     }
 
+    /// Waits out the bar's opening, which moves its buttons.
+    fn let_the_bar_settle(&mut self) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        self.cx.update(|window, _| window.refresh());
+        self.cx.run_until_parked();
+    }
+
+    /// The phrase on the bar, while there is a line to say.
+    fn prompted(&mut self) -> Option<String> {
+        self.view.read_with(self.cx, |view, _| view.prompted())
+    }
+
     fn actions(&self) -> Vec<CopilotAction> {
         self.actions.lock().unwrap().clone()
     }
@@ -205,7 +217,7 @@ fn clicks_beside_the_bar_and_panel_pass_through(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn ask_ai_requests_assistance_and_answers_open_the_panel(cx: &mut TestAppContext) {
+fn ask_ai_asks_for_a_line_and_the_bar_opens_everything_behind_it(cx: &mut TestAppContext) {
     let mut harness = Harness::open(cx);
     harness.click("copilot-assist");
     assert_eq!(harness.actions(), vec![CopilotAction::Assist]);
@@ -215,22 +227,13 @@ fn ask_ai_requests_assistance_and_answers_open_the_panel(cx: &mut TestAppContext
         used_screen: true,
         model: "gpt-6-sol".into(),
         automatic: false,
+        spoken: true,
     });
-    harness.send(CopilotEvent::AnswerDelta {
-        id: 1,
-        text: "Say **hello**.".into(),
-    });
-    harness.send(CopilotEvent::AnswerStatus {
-        id: 1,
-        status: AnswerStatus::Done,
-    });
+    write_line(&mut harness, 1);
+    assert!(!harness.has("copilot-ask"));
+    harness.click("copilot-more");
     assert!(harness.has("copilot-ask"));
-    assert!(
-        harness
-            .host_calls()
-            .iter()
-            .any(|call| call == "resize 720x564")
-    );
+    assert_eq!(last_resize_height(&harness), FULL_HEIGHT);
 }
 
 #[gpui::test]
@@ -245,7 +248,7 @@ fn quick_actions_and_detected_questions_reach_the_engine(cx: &mut TestAppContext
         ..CopilotInsights::default()
     }));
     assert!(!harness.has("copilot-situation"));
-    // Insights open the panel once, unless the user collapsed it.
+    harness.click("copilot-panel");
     harness.click(&*Box::leak(
         format!("copilot-quick-{}", QuickAction::Recap as usize).into_boxed_str(),
     ));
@@ -262,6 +265,7 @@ fn quick_actions_and_detected_questions_reach_the_engine(cx: &mut TestAppContext
 #[gpui::test]
 fn the_panel_says_when_a_recording_pauses_automatic_answers(cx: &mut TestAppContext) {
     let mut harness = Harness::open(cx);
+    harness.click("copilot-panel");
     harness.send(CopilotEvent::Insights(CopilotInsights {
         topic: "Scaling a service business".into(),
         summary: vec!["Two hosts discuss pricing".into()],
@@ -360,14 +364,43 @@ fn a_copilot_that_knows_the_user_does_not_ask_to_be_taught(cx: &mut TestAppConte
     assert!(!harness.has("copilot-teach"));
 }
 
-/// Streams an answer with an instant draft and a researched follow-up.
+fn started(id: u64, spoken: bool, automatic: bool) -> CopilotEvent {
+    CopilotEvent::AnswerStarted {
+        id,
+        title: "What should I say?".into(),
+        used_screen: false,
+        model: "claude-sonnet-5-5".into(),
+        automatic,
+        spoken,
+    }
+}
+
+fn write_line(harness: &mut Harness, id: u64) {
+    harness.send(CopilotEvent::InstantDelta {
+        id,
+        text: "It's **$49 a seat** on the growth plan, and the first month is free.\n[from: mine]"
+            .into(),
+    });
+    harness.send(CopilotEvent::InstantFinished { id });
+    harness.let_the_bar_settle();
+}
+
+fn ask_for_a_line(harness: &mut Harness, id: u64) {
+    harness.send(started(id, true, false));
+    write_line(harness, id);
+}
+
+/// Streams an answer with an instant draft and a researched follow-up into
+/// the open panel.
 fn stream_answer(harness: &mut Harness, researched: &str) {
+    harness.click("copilot-panel");
     harness.send(CopilotEvent::AnswerStarted {
         id: 7,
         title: "What does it cost?".into(),
         used_screen: false,
         model: "gpt-6-sol".into(),
         automatic: true,
+        spoken: true,
     });
     harness.send(CopilotEvent::InstantDelta {
         id: 7,
@@ -518,6 +551,7 @@ fn last_resize_height(harness: &Harness) -> f32 {
 #[gpui::test]
 fn the_live_panel_fits_its_content_up_to_full_height(cx: &mut TestAppContext) {
     let mut harness = Harness::open(cx);
+    harness.click("copilot-panel");
     harness.send(CopilotEvent::Insights(CopilotInsights {
         topic: "Designing effective agent loops".into(),
         summary: vec!["Agent loops need fast, accurate feedback.".into()],
@@ -538,6 +572,7 @@ fn the_live_panel_fits_its_content_up_to_full_height(cx: &mut TestAppContext) {
 #[gpui::test]
 fn an_answer_takes_the_full_panel_from_its_first_word(cx: &mut TestAppContext) {
     let mut harness = Harness::open(cx);
+    harness.click("copilot-panel");
     harness.send(CopilotEvent::Insights(CopilotInsights {
         topic: "Pricing".into(),
         ..CopilotInsights::default()
@@ -549,6 +584,7 @@ fn an_answer_takes_the_full_panel_from_its_first_word(cx: &mut TestAppContext) {
         used_screen: false,
         model: "gpt-6-luna".into(),
         automatic: true,
+        spoken: true,
     });
     assert_eq!(last_resize_height(&harness), FULL_HEIGHT);
 }
@@ -687,7 +723,6 @@ fn the_sheet_offers_six_things_and_links_to_settings(cx: &mut TestAppContext) {
         "copilot-provider-0",
         "copilot-web",
         "copilot-hidden",
-        "copilot-compact-mode",
         "copilot-brain-0",
         "copilot-translate-off",
         "copilot-profile",
@@ -829,44 +864,247 @@ fn a_meeting_ended_by_hand_says_its_notes_are_ready_on_the_bar_alone(cx: &mut Te
     );
 }
 
+fn hear(harness: &mut Harness, speaker: Speaker, text: &str) {
+    harness.send(CopilotEvent::PartialTranscript {
+        speaker,
+        text: text.into(),
+    });
+}
+
 #[gpui::test]
-fn compact_mode_shows_only_the_line_to_say(cx: &mut TestAppContext) {
-    let mut harness = Harness::open_with(
-        cx,
-        CopilotSettings {
-            onboarded: true,
-            compact: true,
-            ..CopilotSettings::default()
-        },
+fn a_line_to_say_goes_on_the_bar_and_follows_the_users_words(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    ask_for_a_line(&mut harness, 7);
+    assert!(harness.has("copilot-prompter"));
+    assert!(!harness.has("copilot-ask"), "the panel stays closed");
+    // Two lines of text, and clicks beside them pass through.
+    assert_eq!(last_resize_height(&harness), 108.0);
+    let first = harness.prompted();
+    assert_eq!(
+        first.as_deref(),
+        Some("It's $49 a seat on the growth plan,")
     );
-    // Insights alone do not open the compact panel.
-    harness.send(CopilotEvent::Insights(CopilotInsights {
-        topic: "Pricing".into(),
-        summary: vec!["Discussing seats".into()],
-        ..CopilotInsights::default()
-    }));
-    assert!(!harness.has("copilot-compact"));
-    harness.send(CopilotEvent::AnswerStarted {
-        id: 7,
-        title: "What does it cost?".into(),
-        used_screen: false,
-        model: "gpt-6-sol".into(),
-        automatic: true,
-    });
-    harness.send(CopilotEvent::InstantDelta {
-        id: 7,
-        text: "It's $49 per seat.\n[from: mine]".into(),
-    });
-    assert!(harness.has("copilot-compact"));
-    assert!(!harness.has("copilot-ask"), "no footer in compact mode");
-    assert!(!harness.has("copilot-insights"));
-    harness.click("copilot-compact-more");
+    hear(
+        &mut harness,
+        Speaker::Me,
+        "It's $49 a seat on the growth plan",
+    );
+    assert_eq!(
+        harness.prompted().as_deref(),
+        Some("and the first month is free.")
+    );
+}
+
+#[gpui::test]
+fn pressing_the_shortcut_again_shows_everything_until_they_say_more(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    harness.send(CopilotEvent::AssistPressed);
+    assert_eq!(harness.actions(), vec![CopilotAction::Assist]);
+    harness.send(started(7, true, false));
+    harness.send(CopilotEvent::AssistPressed);
+    assert!(!harness.has("copilot-ask"), "nothing is written yet");
+    write_line(&mut harness, 7);
+    after_a_moment();
+    harness.send(CopilotEvent::AssistPressed);
     assert!(harness.has("copilot-ask"));
     assert!(harness.has("copilot-answer-grounding"));
-    assert!(matches!(
-        harness.actions().last(),
-        Some(CopilotAction::UpdateSettings(settings)) if !settings.compact
-    ));
+    assert_eq!(harness.actions().len(), 1, "nothing new was asked");
+
+    // From the panel, the shortcut asks for a line, which closes the panel.
+    harness.send(CopilotEvent::AssistPressed);
+    ask_for_a_line(&mut harness, 8);
+    assert_eq!(harness.actions().len(), 2);
+    assert_eq!(last_resize_height(&harness), 108.0);
+
+    // Once they have said more, the line on the bar is out of date.
+    after_a_moment();
+    hear(
+        &mut harness,
+        Speaker::Them,
+        "And what happens if we need to leave early?",
+    );
+    harness.send(CopilotEvent::AssistPressed);
+    assert_eq!(harness.actions().len(), 3);
+}
+
+/// Long enough that a press is about the line showing.
+fn after_a_moment() {
+    std::thread::sleep(std::time::Duration::from_millis(850));
+}
+
+#[gpui::test]
+fn the_shortcut_asks_again_after_a_failure(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    harness.send(started(7, true, false));
+    harness.send(CopilotEvent::AnswerStatus {
+        id: 7,
+        status: AnswerStatus::Failed("No connection".into()),
+    });
+    after_a_moment();
+    harness.send(CopilotEvent::AssistPressed);
+    assert_eq!(harness.actions(), vec![CopilotAction::Assist]);
+}
+
+#[gpui::test]
+fn the_bar_closes_to_its_controls_width(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    let controls = harness.last_shape()[0].width;
+    ask_for_a_line(&mut harness, 7);
+    assert_eq!(harness.last_shape()[0].width, 692.0);
+    harness.click("copilot-dismiss");
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    harness.cx.update(|window, _| window.refresh());
+    harness.cx.run_until_parked();
+    let closing = harness.last_shape()[0].width;
+    assert!(closing < controls + 40.0, "{closing} toward {controls}");
+}
+
+#[gpui::test]
+fn answers_to_read_open_the_panel(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    ask_for_a_line(&mut harness, 7);
+    harness.send(started(8, false, false));
+    assert!(harness.has("copilot-ask"));
+    assert_eq!(last_resize_height(&harness), FULL_HEIGHT);
+}
+
+#[gpui::test]
+fn an_answer_with_no_line_written_to_be_said_opens_the_panel(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    harness.send(started(7, true, false));
+    assert!(!harness.has("copilot-ask"));
+    harness.send(CopilotEvent::AnswerDelta {
+        id: 7,
+        text: "| Plan | Price |".into(),
+    });
+    assert!(harness.has("copilot-ask"));
+}
+
+#[gpui::test]
+fn a_newer_answer_replaces_the_line_only_once_it_has_one(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    ask_for_a_line(&mut harness, 7);
+    harness.send(started(8, true, true));
+    assert_eq!(
+        harness.prompted().as_deref(),
+        Some("It's $49 a seat on the growth plan,")
+    );
+    harness.send(CopilotEvent::InstantDelta {
+        id: 8,
+        text: "Yes, you can leave any time.".into(),
+    });
+    assert_eq!(
+        harness.prompted().as_deref(),
+        Some("Yes, you can leave any time.")
+    );
+}
+
+#[gpui::test]
+fn a_correction_comes_back_for_a_line_already_said(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    ask_for_a_line(&mut harness, 7);
+    harness.click("copilot-dismiss");
+    assert!(harness.prompted().is_none());
+    harness.send(CopilotEvent::AnswerDelta {
+        id: 7,
+        text: "Correction: It's $59 a seat since October.".into(),
+    });
+    assert!(harness.prompted().is_none(), "not word by word");
+    harness.send(CopilotEvent::AnswerStatus {
+        id: 7,
+        status: AnswerStatus::Done,
+    });
+    assert_eq!(
+        harness.prompted().as_deref(),
+        Some("It's $59 a seat since October.")
+    );
+}
+
+#[gpui::test]
+fn an_automatic_answer_joins_the_panel_the_user_is_reading(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    harness.click("copilot-panel");
+    harness.send(started(7, true, true));
+    assert!(harness.has("copilot-ask"));
+    assert!(harness.prompted().is_none());
+}
+
+#[gpui::test]
+fn insights_wait_in_the_panel_without_opening_it(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    harness.send(CopilotEvent::Insights(CopilotInsights {
+        topic: "Pricing".into(),
+        ..CopilotInsights::default()
+    }));
+    assert!(!harness.has("copilot-insights"));
+    harness.click("copilot-panel");
+    assert!(harness.has("copilot-insights"));
+}
+
+#[gpui::test]
+fn an_alert_waits_for_the_line_and_then_shows_alone(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    ask_for_a_line(&mut harness, 7);
+    harness.send(CopilotEvent::Alert(CopilotAlert {
+        kind: AlertKind::Contradiction,
+        text: "You said $39; your pricing sheet says $49.".into(),
+        context: String::new(),
+    }));
+    assert!(!harness.has("copilot-alert"), "the user is mid-sentence");
+    harness.click("copilot-dismiss");
+    assert!(harness.has("copilot-alert"));
+    assert!(!harness.has("copilot-ask"));
+    assert!(last_resize_height(&harness) < 300.0);
+    harness.click("copilot-alert-dismiss");
+    assert_eq!(harness.last_shape().len(), 1, "the panel closes with it");
+
+    // Asking for a line answers the alert showing, which does not come back.
+    harness.send(CopilotEvent::Alert(CopilotAlert {
+        kind: AlertKind::Mention,
+        text: "James, what do you think?".into(),
+        context: String::new(),
+    }));
+    ask_for_a_line(&mut harness, 8);
+    harness.click("copilot-dismiss");
+    assert_eq!(harness.last_shape().len(), 1);
+
+    // A line nobody asked for does not settle an alert, and a question can
+    // be typed while one shows.
+    let mention = CopilotEvent::Alert(CopilotAlert {
+        kind: AlertKind::Mention,
+        text: "James, what do you think?".into(),
+        context: String::new(),
+    });
+    harness.send(mention.clone());
+    harness.send(mention);
+    assert!(
+        !harness.has("copilot-ask"),
+        "a second alert shows alone too"
+    );
+    harness.send(started(9, true, true));
+    write_line(&mut harness, 9);
+    harness.click("copilot-dismiss");
+    assert!(harness.has("copilot-alert"));
+    harness.send(CopilotEvent::FocusAsk);
+    assert!(harness.has("copilot-ask"));
+
+    // Closing the panel puts the alert away for good.
+    harness.click("copilot-panel");
+    ask_for_a_line(&mut harness, 10);
+    harness.click("copilot-dismiss");
+    assert_eq!(harness.last_shape().len(), 1);
+}
+
+#[gpui::test]
+fn the_wrap_up_replaces_an_alert(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    harness.send(CopilotEvent::Alert(CopilotAlert {
+        kind: AlertKind::Mention,
+        text: "James, what do you think?".into(),
+        context: String::new(),
+    }));
+    harness.send(CopilotEvent::Ending);
+    assert_eq!(last_resize_height(&harness), FULL_HEIGHT);
 }
 
 #[gpui::test]
@@ -899,6 +1137,7 @@ fn hearing_your_name_raises_an_alert_you_can_answer_from(cx: &mut TestAppContext
 #[gpui::test]
 fn the_live_panel_shows_the_checklist_the_brief_and_promises(cx: &mut TestAppContext) {
     let mut harness = Harness::open(cx);
+    harness.click("copilot-panel");
     harness.send(CopilotEvent::Checklist(vec![
         ChecklistItem {
             label: "Budget".into(),

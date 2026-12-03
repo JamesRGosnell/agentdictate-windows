@@ -11,6 +11,8 @@ mod history;
 mod meetings;
 mod model_catalog;
 mod overlay;
+#[cfg(feature = "desktop")]
+mod prompter;
 mod replacements;
 mod route;
 mod settings;

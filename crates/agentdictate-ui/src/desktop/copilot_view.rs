@@ -15,10 +15,10 @@ use agentdictate_core::{
     has_several_voices, researched_follow_up,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, FontWeight, Hsla, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render, ScrollHandle, SharedString,
-    Stateful, Subscription, WeakEntity, Window, WindowControlArea, canvas, div, prelude::*, px,
-    rems, svg,
+    Animation, AnimationExt, AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, FontWeight,
+    HighlightStyle, Hsla, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render,
+    ScrollHandle, SharedString, Stateful, StyledText, Subscription, WeakEntity, Window,
+    WindowControlArea, canvas, div, ease_out_quint, prelude::*, px, rems, svg,
 };
 use gpui_component::{
     h_flex,
@@ -33,6 +33,7 @@ use crate::copilot::{
     COPILOT_TOP_MARGIN, COPILOT_WIDTH, CopilotEffect, CopilotShape, CopilotViewModel,
     CopilotWindowHost, source_host,
 };
+use crate::prompter::Prompter;
 
 #[cfg(windows)]
 const FONT: &str = "Segoe UI";
@@ -62,8 +63,20 @@ const PILL_HEIGHT: f32 = 38.0;
 const PANEL_RADIUS: f32 = 18.0;
 /// The shortest the live panel shrinks to around little content.
 const LIVE_PANEL_MIN_HEIGHT: f32 = 160.0;
-/// The compact panel: room for the line to say and nothing else.
-const COMPACT_PANEL_HEIGHT: f32 = 132.0;
+/// The bar while it shows a line to say.
+const PROMPTER_HEIGHT: f32 = 68.0;
+const PROMPTER_RADIUS: f32 = 22.0;
+/// How long the bar takes to open for a line, and to close after it.
+const MORPH: Duration = Duration::from_millis(170);
+/// The level under which the user is between words, not speaking.
+const VOICE_LEVEL: f32 = 0.27;
+/// The other side saying this much more makes a second press ask again.
+const NEW_WORDS: usize = 6;
+/// How long what they said before a line was asked for may take to be
+/// transcribed.
+const SETTLE: Duration = Duration::from_secs(2);
+/// A press this soon after a line appears is not about that line.
+const JUST_SHOWN: Duration = Duration::from_millis(800);
 /// How long the end button waits for its confirming second click.
 const END_CONFIRM: Duration = Duration::from_secs(4);
 const NOTICE_TTL: Duration = Duration::from_secs(4);
@@ -291,14 +304,31 @@ fn covers_question(title: &str, question: &str) -> bool {
         || agentdictate_core::utterance_similarity(title, question) >= 0.4
 }
 
+/// The line to say being followed on the bar.
+struct Prompting {
+    answer: u64,
+    prompter: Prompter,
+    shown: Instant,
+    advanced: Instant,
+    /// What the other side had said when the line was asked for.
+    them_words: usize,
+    /// A newer answer, which takes over once it has a line to show.
+    upcoming: Option<u64>,
+}
+
 pub struct CopilotWindow {
     model: CopilotViewModel,
     actions: CopilotActionSink,
     host: Rc<dyn CopilotWindowHost>,
     tab: Tab,
     panel_open: bool,
-    /// The user collapsed the panel; insights no longer reopen it.
-    user_collapsed: bool,
+    /// The panel opened by itself for an alert and shows only that.
+    alert_alone: bool,
+    prompting: Option<Prompting>,
+    /// When the bar began changing between its controls and a line.
+    morph: Option<Instant>,
+    /// How wide the bar is with its controls, measured before a line opened.
+    controls_width: f32,
     settings_open: bool,
     visible: bool,
     typing: bool,
@@ -421,7 +451,10 @@ impl ShapeTracker {
             radius,
         };
         self.bar
-            .map(|bounds| shape(bounds, PILL_HEIGHT / 2.0))
+            .map(|bounds| {
+                let height = f32::from(bounds.size.height) + 2.0;
+                shape(bounds, PROMPTER_RADIUS.min(height / 2.0))
+            })
             .into_iter()
             .chain(self.panel.map(|bounds| shape(bounds, PANEL_RADIUS)))
             .collect()
@@ -535,7 +568,10 @@ impl CopilotWindow {
             // The session starts as the bar alone so it covers as little of
             // the meeting as possible; content opens the panel.
             panel_open: false,
-            user_collapsed: false,
+            alert_alone: false,
+            prompting: None,
+            morph: None,
+            controls_width: COPILOT_WIDTH / 2.0,
             settings_open: false,
             visible: true,
             typing: false,
@@ -564,10 +600,16 @@ impl CopilotWindow {
     fn start_ticker(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
+                let Ok(prompting) = this.read_with(cx, |this, _| this.prompting.is_some()) else {
+                    return;
+                };
+                // The line to say moves with the voice, so it needs a finer
+                // beat than the meters.
                 cx.background_executor()
-                    .timer(Duration::from_millis(90))
+                    .timer(Duration::from_millis(if prompting { 33 } else { 90 }))
                     .await;
                 let Ok(animating) = this.update(cx, |this, cx| {
+                    this.follow_voice(cx);
                     if this.notice_at.is_some_and(|at| at.elapsed() >= NOTICE_TTL) {
                         this.notice_at = None;
                         this.model.notice = None;
@@ -584,6 +626,7 @@ impl CopilotWindow {
                             this.model.listen,
                             ListenState::Listening | ListenState::Starting
                         ) || this.model.answer_active()
+                            || this.prompting.is_some()
                             || this.model.ending);
                     if animating {
                         cx.notify();
@@ -611,8 +654,17 @@ impl CopilotWindow {
     pub fn apply(&mut self, event: CopilotEvent, window: &mut Window, cx: &mut Context<Self>) {
         let had_notice = self.model.notice.clone();
         let settings_event = matches!(event, CopilotEvent::Settings(_));
-        let answer_started = matches!(event, CopilotEvent::AnswerStarted { .. });
-        let insights = matches!(event, CopilotEvent::Insights(_));
+        let answer_started = match &event {
+            CopilotEvent::AnswerStarted {
+                id,
+                spoken,
+                automatic,
+                ..
+            } => Some((*id, *spoken, *automatic)),
+            _ => None,
+        };
+        self.follow_words(&event);
+        let corrected = self.newest_corrected();
         let quiet = matches!(event, CopilotEvent::NotesSaved { quiet: true, .. });
         let ending = !quiet
             && matches!(
@@ -620,7 +672,7 @@ impl CopilotWindow {
                 CopilotEvent::Ending | CopilotEvent::NotesSaved { .. }
             );
         let alert = matches!(event, CopilotEvent::Alert(_));
-        if answer_started
+        if answer_started.is_some()
             && let Some(latest) = self.model.answers.last()
             && (latest.status.is_active() || latest.instant_active)
         {
@@ -632,9 +684,9 @@ impl CopilotWindow {
             CopilotEffect::None => {}
             CopilotEffect::ToggleVisibility => self.set_visible(!self.visible, cx),
             CopilotEffect::Show => self.set_visible(true, cx),
+            CopilotEffect::Assist => self.assist(cx),
             CopilotEffect::FocusAsk => {
-                self.panel_open = true;
-                self.settings_open = false;
+                self.open_panel();
                 self.start_typing(window, cx);
             }
             CopilotEffect::ScrollTranscript => {
@@ -647,37 +699,54 @@ impl CopilotWindow {
                 return;
             }
         }
-        if answer_started {
-            // New answers appear at the top of the live panel.
-            self.panel_open = true;
-            self.settings_open = false;
-            self.tab = Tab::Live;
-            self.body_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        if let Some((id, spoken, automatic)) = answer_started {
+            // A line to say goes on the bar; only what the user is already
+            // reading in the panel, or asked to read, belongs there. Without
+            // the microphone the bar cannot follow them through it.
+            let reading = self.panel_open && !self.alert_alone && (automatic || self.typing);
+            if !spoken || reading || !self.model.settings.capture_microphone {
+                self.stop_prompting(cx);
+                self.open_panel();
+            } else if let Some(prompting) = &mut self.prompting
+                && !prompting.prompter.is_empty()
+            {
+                // The user may be in the middle of the line showing.
+                prompting.upcoming = Some(id);
+            } else {
+                self.start_prompting(id);
+            }
         }
-        if alert {
-            // An alert is worth interrupting for, hidden or collapsed.
-            self.panel_open = true;
-            self.settings_open = false;
-            self.tab = Tab::Live;
-            self.body_scroll.set_offset(gpui::point(px(0.), px(0.)));
-            self.set_visible(true, cx);
+        self.update_line();
+        if !corrected
+            && self.newest_corrected()
+            && self.prompting.is_none()
+            && !self.panel_open
+            && self.model.settings.capture_microphone
+        {
+            // They have said the line, and it was wrong.
+            if let Some(id) = self.model.answers.last().map(|answer| answer.id) {
+                self.start_prompting(id);
+                self.update_line();
+            }
         }
-        // Compact mode opens for a line to say, not for insights.
-        if insights && !self.panel_open && !self.user_collapsed && !self.model.settings.compact {
-            self.panel_open = true;
+        if alert && self.prompting.is_none() {
+            self.show_alert(cx);
         }
         if quiet {
             // The meeting was ended by hand: only a small bar says the notes
             // are ready.
             self.panel_open = false;
+            self.alert_alone = false;
             self.settings_open = false;
             self.tab = Tab::Live;
+            self.prompting = None;
             self.stop_typing(false, cx);
             self.set_visible(true, cx);
         }
         if ending {
             // The wrap-up is shown even if the copilot was hidden or collapsed.
             self.panel_open = true;
+            self.alert_alone = false;
             self.settings_open = false;
             self.tab = Tab::Live;
             self.stop_typing(false, cx);
@@ -690,6 +759,190 @@ impl CopilotWindow {
             self.notice_at = Some(Instant::now());
         }
         cx.notify();
+    }
+
+    fn newest_corrected(&self) -> bool {
+        self.model
+            .answers
+            .last()
+            .is_some_and(AnswerCardModel::is_corrected)
+    }
+
+    /// Shows the newest answer's line as written so far.
+    fn update_line(&mut self) {
+        let Some(answer) = self.model.answers.last() else {
+            return;
+        };
+        let (id, script, automatic) = (answer.id, answer.script(), answer.automatic);
+        let failed = matches!(answer.status, AnswerStatus::Failed(_));
+        let only_research = script.is_empty() && !answer.body.trim().is_empty();
+        let Some(prompting) = &mut self.prompting else {
+            return;
+        };
+        if only_research {
+            // Nothing was written to be said: this is for reading.
+            self.prompting = None;
+            self.open_panel();
+            return;
+        }
+        if prompting.upcoming == Some(id) && failed && automatic {
+            // Nobody asked for it; the line showing is still good.
+            prompting.upcoming = None;
+        } else if prompting.upcoming == Some(id) && (failed || !script.is_empty()) {
+            self.start_prompting(id);
+        }
+        if let Some(prompting) = &mut self.prompting
+            && prompting.answer == id
+        {
+            prompting.prompter.set_line(&script);
+        }
+    }
+
+    /// Opens the panel on its newest answer.
+    fn open_panel(&mut self) {
+        self.panel_open = true;
+        self.alert_alone = false;
+        self.settings_open = false;
+        self.tab = Tab::Live;
+        self.body_scroll.set_offset(gpui::point(px(0.), px(0.)));
+    }
+
+    /// An alert is worth interrupting for, hidden or collapsed, but not worth
+    /// the whole panel.
+    fn show_alert(&mut self, cx: &mut Context<Self>) {
+        let alone = !self.panel_open || self.alert_alone;
+        self.open_panel();
+        self.alert_alone = alone;
+        self.set_visible(true, cx);
+    }
+
+    fn close_alert(&mut self) {
+        self.model.alert = None;
+        if std::mem::take(&mut self.alert_alone) {
+            self.panel_open = false;
+        }
+    }
+
+    /// The assist shortcut: asks what to say or, pressed again while that
+    /// line still answers what they said, shows everything behind it.
+    fn assist(&mut self, cx: &mut Context<Self>) {
+        let shown = self.visible;
+        self.set_visible(true, cx);
+        let failed = self
+            .model
+            .latest_answer()
+            .is_some_and(|answer| matches!(answer.status, AnswerStatus::Failed(_)));
+        match &self.prompting {
+            // A line that appeared by itself under the user's finger is
+            // already what they were asking for.
+            Some(prompting) if shown && prompting.shown.elapsed() < JUST_SHOWN => {}
+            Some(prompting)
+                if shown
+                    && !failed
+                    && self.model.them_words() < prompting.them_words + NEW_WORDS =>
+            {
+                if prompting.upcoming.is_none() && !prompting.prompter.is_empty() {
+                    self.open_panel();
+                }
+            }
+            _ => self.act(CopilotAction::Assist),
+        }
+    }
+
+    fn start_prompting(&mut self, answer: u64) {
+        if self.prompting.is_none() {
+            if self.morph.is_none()
+                && let Some(bar) = self.shape.borrow().bar
+            {
+                self.controls_width = f32::from(bar.size.width) + 2.0;
+            }
+            self.morph = Some(Instant::now());
+        }
+        let asked = self
+            .model
+            .latest_answer()
+            .is_some_and(|answer| !answer.automatic);
+        if self.panel_open && asked {
+            // Asking for a line is the answer to the alert showing.
+            self.model.alert = None;
+        }
+        self.panel_open = false;
+        self.alert_alone = false;
+        self.settings_open = false;
+        self.prompting = Some(Prompting {
+            answer,
+            prompter: Prompter::new(&self.model.partial_me),
+            shown: Instant::now(),
+            advanced: Instant::now(),
+            them_words: self.model.them_words(),
+            upcoming: None,
+        });
+    }
+
+    fn stop_prompting(&mut self, cx: &mut Context<Self>) {
+        if self.prompting.take().is_some() {
+            self.morph = Some(Instant::now());
+            // An alert raised meanwhile waited for the line to be said.
+            if self.model.alert.is_some() {
+                self.show_alert(cx);
+            }
+        }
+    }
+
+    /// The phrase on the bar, while there is a line to say.
+    #[cfg(feature = "test-support")]
+    pub fn prompted(&self) -> Option<String> {
+        self.prompting
+            .as_ref()
+            .and_then(|prompting| prompting.prompter.cue())
+            .map(|cue| cue.phrase)
+    }
+
+    /// Moves the line to say along with the words just heard.
+    fn follow_words(&mut self, event: &CopilotEvent) {
+        let Some(Prompting { prompter, .. }) = &mut self.prompting else {
+            return;
+        };
+        match event {
+            CopilotEvent::PartialTranscript {
+                speaker: Speaker::Me,
+                text,
+            } => prompter.hear(text),
+            CopilotEvent::Transcript(line) => match line.speaker {
+                Speaker::Me => prompter.hear_line(&line.text),
+                Speaker::Them => prompter.hear_them(&line.text),
+            },
+            _ => {}
+        }
+    }
+
+    /// Moves the line to say along with the user's voice, and takes it away
+    /// once it has done its job.
+    fn follow_voice(&mut self, cx: &mut Context<Self>) {
+        let Some(prompting) = &mut self.prompting else {
+            return;
+        };
+        let speaking = self.model.speaking_me
+            && self
+                .model
+                .levels_me
+                .last()
+                .is_some_and(|level| *level >= VOICE_LEVEL);
+        let now = Instant::now();
+        let elapsed = now.duration_since(prompting.advanced).as_secs_f32();
+        prompting.advanced = now;
+        prompting.prompter.advance(elapsed, speaking);
+        if prompting.shown.elapsed() < SETTLE {
+            prompting.them_words = prompting.them_words.max(self.model.them_words());
+        }
+        let written = prompting.upcoming.is_none()
+            && self.model.answers.last().is_none_or(|answer| {
+                !answer.instant_active
+                    && (!answer.status.is_active() || !answer.script().is_empty())
+            });
+        if prompting.prompter.is_over(written) {
+            self.stop_prompting(cx);
+        }
     }
 
     /// Opens the settings sheet.
@@ -744,9 +997,7 @@ impl CopilotWindow {
             && insights.summary.is_empty()
             && insights.question.is_none()
             && insights.suggestions.is_empty();
-        if self.compact_shown() {
-            COMPACT_PANEL_HEIGHT
-        } else if first_run {
+        if first_run {
             220.0
         } else if self.live_body_shown() {
             self.live_fit.get().height().unwrap_or(COPILOT_PANEL_HEIGHT)
@@ -764,18 +1015,7 @@ impl CopilotWindow {
             && self.tab == Tab::Live
             && !self.model.ending
             && self.model.notes_path.is_none()
-            && self.model.answers.is_empty()
-            && !self.compact_shown()
-    }
-
-    /// Whether the panel shows only the line to say.
-    fn compact_shown(&self) -> bool {
-        self.model.settings.compact
-            && !self.settings_open
-            && self.tab == Tab::Live
-            && !self.model.ending
-            && self.model.notes_path.is_none()
-            && self.model.alert.is_none()
+            && (self.model.answers.is_empty() || self.alert_alone)
     }
 
     /// Whether only the notes-ready bar is shown: the meeting was ended by
@@ -789,6 +1029,8 @@ impl CopilotWindow {
             + COPILOT_BAR_HEIGHT
             + if self.panel_open {
                 COPILOT_PANEL_GAP + self.panel_height()
+            } else if self.prompting.is_some() || self.morph.is_some() {
+                PROMPTER_HEIGHT - PILL_HEIGHT
             } else {
                 0.0
             }
@@ -923,7 +1165,7 @@ impl CopilotWindow {
         )
     }
 
-    fn render_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_controls(&mut self, cx: &mut Context<Self>) -> Div {
         let shortcuts = self.model.shortcuts.clone();
         let listening = self.model.listen == ListenState::Listening;
         let levels: Vec<f32> = self
@@ -1020,27 +1262,11 @@ impl CopilotWindow {
         // When answers come only on request, Ask AI is tinted as the way to
         // get one.
         let on_demand = !self.model.settings.auto_answer;
-        let pill = h_flex()
-            .debug_selector(|| "copilot-bar".to_owned())
-            .id("copilot-bar")
-            .relative()
-            .h(px(PILL_HEIGHT))
-            .pl(px(4.))
-            .pr(px(4.))
+        h_flex()
+            .flex_none()
+            .px(px(4.))
             .gap(px(1.))
             .items_center()
-            .rounded(px(PILL_HEIGHT / 2.0))
-            // Empty parts of the bar move the window; buttons occlude it.
-            .window_control_area(WindowControlArea::Drag)
-            .bg(color(GLASS))
-            .border_1()
-            .border_color(color(BORDER))
-            .shadow(vec![gpui::BoxShadow {
-                color: gpui::rgba(0x00000066).into(),
-                offset: gpui::point(px(0.), px(6.)),
-                blur_radius: px(14.),
-                spread_radius: px(0.),
-            }])
             .child(
                 div()
                     .id("copilot-grip")
@@ -1092,7 +1318,6 @@ impl CopilotWindow {
                     .child(keycaps(&shortcuts.assist))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.act(CopilotAction::Assist);
-                        this.panel_open = true;
                         cx.notify();
                     })),
             )
@@ -1123,29 +1348,10 @@ impl CopilotWindow {
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.panel_open = !this.panel_open;
-                    this.user_collapsed = !this.panel_open;
                     if !this.panel_open {
+                        this.close_alert();
                         this.stop_typing(true, cx);
                     }
-                    cx.notify();
-                })),
-            )
-            .child(
-                icon_button(
-                    "copilot-compact-toggle",
-                    if self.model.settings.compact {
-                        "plus"
-                    } else {
-                        "minus"
-                    },
-                    if self.model.settings.compact {
-                        ACCENT
-                    } else {
-                        MUTED
-                    },
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.update_settings(|settings| settings.compact = !settings.compact);
                     cx.notify();
                 })),
             )
@@ -1158,6 +1364,7 @@ impl CopilotWindow {
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.settings_open = !this.settings_open;
                     this.panel_open = true;
+                    this.alert_alone = false;
                     if this.settings_open {
                         this.load_text_settings(window, cx);
                     } else {
@@ -1192,13 +1399,65 @@ impl CopilotWindow {
                     },
                 ))
             })
+    }
+
+    /// The bar: its controls or, while there is one, the line to say.
+    fn render_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let prompting = self.prompting.is_some();
+        let content = if prompting {
+            self.render_prompter(cx).into_any_element()
+        } else {
+            self.render_controls(cx).into_any_element()
+        };
+        let full_width = COPILOT_WIDTH - 2.0 * SHADOW_MARGIN;
+        // Between the controls, which take the width they need, and the line.
+        let size = match self.morph {
+            Some(morph) => {
+                window.request_animation_frame();
+                let at = morph.elapsed().as_secs_f32() / MORPH.as_secs_f32();
+                let at = ease_out_quint()(at.min(1.0));
+                let at = if prompting { at } else { 1.0 - at };
+                Some((
+                    self.controls_width + (full_width - self.controls_width) * at,
+                    PILL_HEIGHT + (PROMPTER_HEIGHT - PILL_HEIGHT) * at,
+                ))
+            }
+            None => prompting.then_some((full_width, PROMPTER_HEIGHT)),
+        };
+        let height = size.map_or(PILL_HEIGHT, |(_, height)| height);
+        let bar = h_flex()
+            .debug_selector(|| "copilot-bar".to_owned())
+            .id("copilot-bar")
+            .relative()
+            .h(px(height))
+            .when_some(size, |bar, (width, _)| bar.w(px(width)).overflow_hidden())
+            .items_center()
+            .justify_center()
+            .rounded(px(PROMPTER_RADIUS.min(height / 2.0)))
+            // Empty parts of the bar move the window; buttons occlude it.
+            .window_control_area(WindowControlArea::Drag)
+            .bg(color(GLASS))
+            .border_1()
+            .border_color(color(BORDER))
+            .shadow(vec![gpui::BoxShadow {
+                color: gpui::rgba(0x00000066).into(),
+                offset: gpui::point(px(0.), px(6.)),
+                blur_radius: px(14.),
+                spread_radius: px(0.),
+            }])
+            .child(content)
             .child(shape_probe(&self.shape, &self.host, false));
         h_flex()
             .w_full()
-            .h(px(COPILOT_BAR_HEIGHT))
+            .min_h(px(COPILOT_BAR_HEIGHT))
             .pt(px(COPILOT_TOP_MARGIN))
+            .items_start()
             .justify_center()
-            .child(pill)
+            .child(bar)
     }
 
     /// The bar after a meeting ended by hand: the notes are ready, one
@@ -1277,69 +1536,114 @@ impl CopilotWindow {
             .child(pill)
     }
 
-    /// The panel in compact mode: the line to say, large, and where it
-    /// comes from.
-    fn render_compact(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let latest = self.model.latest_answer().cloned();
-        let (line, grounding, checking) = match &latest {
-            Some(answer) => (
-                answer.line_to_say(),
-                answer.grounding.filter(|_| answer.shown == 0),
-                answer.status.is_active(),
+    /// The bar while there is a line to say: the phrase being said, fading as
+    /// the user says it, and the one after it.
+    fn render_prompter(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let answer = self.model.latest_answer();
+        let cue = self
+            .prompting
+            .as_ref()
+            .and_then(|prompting| prompting.prompter.cue());
+        let failure = answer.and_then(|answer| match &answer.status {
+            AnswerStatus::Failed(message) => Some(message.clone()),
+            _ => None,
+        });
+        let corrected = answer.is_some_and(AnswerCardModel::is_corrected);
+        let grounding = answer.and_then(|answer| answer.grounding);
+        let phrase = cue.as_ref().map_or(0, |cue| cue.index);
+        let text = match cue {
+            Some(cue) => {
+                let said = HighlightStyle {
+                    color: Some(color(DIM)),
+                    ..HighlightStyle::default()
+                };
+                v_flex()
+                    .child(
+                        div()
+                            .debug_selector(|| "copilot-phrase".to_owned())
+                            .text_size(px(19.))
+                            .line_height(px(28.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
+                            .child(
+                                StyledText::new(cue.phrase).with_highlights([(0..cue.said, said)]),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(22.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(14.))
+                            .line_height(px(22.))
+                            .text_color(color(MUTED))
+                            .child(cue.next),
+                    )
+            }
+            None => v_flex().child(
+                div()
+                    .text_size(px(14.))
+                    .text_color(color(if failure.is_some() { WARNING } else { MUTED }))
+                    .child(failure.unwrap_or_else(|| "Writing your line\u{2026}".into())),
             ),
-            None => (String::new(), None, false),
         };
-        let waiting = line.trim().is_empty();
-        v_flex()
-            .debug_selector(|| "copilot-compact".to_owned())
-            .id("copilot-compact-body")
+        h_flex()
+            .debug_selector(|| "copilot-prompter".to_owned())
             .size_full()
-            .overflow_y_scroll()
-            .gap(px(6.))
-            .px(px(18.))
-            .py(px(14.))
+            .pl(px(14.))
+            .pr(px(8.))
+            .gap(px(10.))
+            .items_center()
             .child(
                 div()
-                    .w_full()
-                    .text_size(px(if waiting { 13. } else { 17. }))
-                    .line_height(rems(1.4))
-                    .text_color(color(if waiting { DIM } else { TEXT }))
-                    .child(if waiting {
-                        if latest.is_some() {
-                            "Writing your line\u{2026}".to_owned()
-                        } else {
-                            "The line to say appears here when they ask you something.".to_owned()
-                        }
-                    } else {
-                        // Markdown emphasis is for the full card.
-                        line.replace("**", "")
-                    }),
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(text.with_animation(
+                        ("copilot-phrase", phrase),
+                        Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                        |text, at| text.opacity(0.3 + 0.7 * at).mt(px(8. * (1. - at))),
+                    )),
             )
-            .when(!waiting, |column| {
-                column.child(
-                    h_flex()
-                        .gap(px(10.))
-                        .text_size(px(11.))
-                        .text_color(color(DIM))
-                        .when_some(grounding, |row, grounding| {
-                            row.child(grounding_mark(grounding))
-                        })
-                        .when(checking, |row| row.child("Checking the facts"))
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .debug_selector(|| "copilot-compact-more".to_owned())
-                                .id("copilot-compact-more")
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(color(TEXT)))
-                                .child("Show everything")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.update_settings(|settings| settings.compact = false);
-                                    cx.notify();
-                                })),
+            .child(
+                v_flex()
+                    .flex_none()
+                    .items_end()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .child(
+                                bar_button("copilot-more")
+                                    .h(px(26.))
+                                    .child(keycaps(&self.model.shortcuts.assist))
+                                    .child(icon("chevron-down", 13., MUTED))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.panel_open = true;
+                                        this.tab = Tab::Live;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                icon_button("copilot-dismiss", "x", MUTED)
+                                    .size(px(26.))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.stop_prompting(cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex().h(px(16.)).pr(px(8.)).text_size(px(11.)).map(
+                            |mark| match grounding {
+                                _ if corrected => {
+                                    mark.text_color(color(WARNING)).child("Corrected")
+                                }
+                                Some(grounding) => mark.child(grounding_mark(grounding)),
+                                None => mark,
+                            },
                         ),
-                )
-            })
+                    ),
+            )
     }
 
     /// Something that needs the user's eye now: their name was said, or
@@ -1401,7 +1705,7 @@ impl CopilotWindow {
                                     .child(icon("sparkles", 11., ACCENT))
                                     .child("What should I say?")
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.model.alert = None;
+                                        this.close_alert();
                                         this.act(CopilotAction::AnswerQuestion(question.clone()));
                                         cx.notify();
                                     })),
@@ -1412,7 +1716,7 @@ impl CopilotWindow {
                                 .debug_selector(|| "copilot-alert-dismiss".to_owned())
                                 .child("Dismiss")
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.model.alert = None;
+                                    this.close_alert();
                                     cx.notify();
                                 })),
                         ),
@@ -1478,9 +1782,16 @@ impl CopilotWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         // After the meeting, the transcript stays one tab away from the wrap-up.
-        let compact = self.compact_shown();
-        let body: AnyElement = if compact {
-            self.render_compact(cx).into_any_element()
+        let alert_alone = self.alert_alone && !self.settings_open && self.tab == Tab::Live;
+        let body: AnyElement = if alert_alone {
+            let fit = fit_probe(&self.live_fit, cx.entity().downgrade(), FitProbe::Content);
+            div()
+                .relative()
+                .w_full()
+                .p(px(8.))
+                .children(self.render_alert(cx))
+                .child(fit)
+                .into_any_element()
         } else if self.settings_open {
             self.render_settings(cx).into_any_element()
         } else if self.tab == Tab::Transcript {
@@ -1490,7 +1801,7 @@ impl CopilotWindow {
         } else {
             self.render_live(window, cx).into_any_element()
         };
-        let show_footer = !compact
+        let show_footer = !alert_alone
             && !self.settings_open
             && !self.model.ending
             && self.model.notes_path.is_none();
@@ -1519,7 +1830,7 @@ impl CopilotWindow {
                         spread_radius: px(0.),
                     }])
                     .child(shape_probe(&self.shape, &self.host, true))
-                    .when(!compact, |panel| panel.child(self.render_header(cx)))
+                    .when(!alert_alone, |panel| panel.child(self.render_header(cx)))
                     .child(
                         div()
                             .relative()
@@ -3452,6 +3763,14 @@ impl CopilotWindow {
 
 impl Render for CopilotWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.panel_open {
+            // The panel shows the line with everything else.
+            self.prompting = None;
+            self.morph = None;
+        }
+        if self.morph.is_some_and(|morph| morph.elapsed() >= MORPH) {
+            self.morph = None;
+        }
         self.sync_host(cx);
         if !self.panel_open && self.shape.borrow().panel.is_some() {
             self.shape.borrow_mut().panel = None;
@@ -3460,7 +3779,7 @@ impl Render for CopilotWindow {
         let bar = if self.notes_ready_shown() {
             self.render_notes_ready(cx).into_any_element()
         } else {
-            self.render_bar(cx).into_any_element()
+            self.render_bar(window, cx).into_any_element()
         };
         let panel = self.panel_open.then(|| self.render_panel(window, cx));
         div()
