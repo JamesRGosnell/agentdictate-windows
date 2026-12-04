@@ -218,6 +218,14 @@ does not reach other apps, including chat apps that use it to send.
 - **Webhook.** Paste an address into **Send finished meetings to** and each
   finished meeting is posted there as JSON (title, people, summary,
   commitments, notes, transcript), for a CRM, Notion, Zapier, or Make.
+- **Send to Leadlord.** Once Leadlord's HQ tool is set up (below), a finished
+  meeting's wrap-up and each meeting on the Meetings page offer **Send to
+  Leadlord**. It asks for a second click, since it shares the whole
+  conversation: HQ lists the meeting with its transcript, writes a recap, posts
+  it in Discord, and updates the company Brain. Nothing is sent otherwise.
+  Sending a meeting again does not duplicate it, and retries a recap that
+  failed. Your lines carry your name from Settings, and voices without a name
+  stay "Them A".
 
 The chevron on the bar opens and closes the panel.
 
@@ -259,9 +267,14 @@ is stored with the owner-protected copilot settings, redacted from settings
 logs, and passed to the child CLI as `BWS_ACCESS_TOKEN`, never in command
 arguments or model prompts. Node, `bws`, and
 the checkout's CLI dependencies must be available to the desktop process. The
-copilot invokes only bounded `brain search` and `brain read` commands, without a shell;
+copilot invokes only bounded `brain search` and `brain read` commands, and
+`meeting import` when you send a meeting, without a shell;
 the HQ CLI's underlying shared credential can still have broader permissions.
 A changed revision requires a fresh read.
+
+`meeting import` needs a Leadlord checkout that has it; an older one answers
+that this computer's copy of Leadlord is too old. **Send to Leadlord** shows
+whenever the CLI path is saved, whichever brain is chosen.
 
 Answers about you and your business come from your own material first, so the
 copilot quotes your real prices, offer, and results instead of guessing.

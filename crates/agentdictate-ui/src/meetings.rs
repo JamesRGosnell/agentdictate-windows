@@ -137,6 +137,8 @@ pub struct MeetingDetailViewModel {
     pub my_notes: String,
     /// How the user spoke, in Markdown.
     pub scorecard: String,
+    /// Leadlord is set up, so this meeting can be sent to it.
+    pub leadlord_ready: bool,
 }
 
 impl MeetingDetailViewModel {
@@ -155,7 +157,15 @@ impl MeetingDetailViewModel {
             promises: notes.promises,
             my_notes: notes.my_notes,
             scorecard: notes.scorecard,
+            leadlord_ready: false,
         }
+    }
+
+    /// Whether this meeting can be sent to Leadlord: it is set up, and
+    /// something was said.
+    #[must_use]
+    pub fn can_send_to_leadlord(&self) -> bool {
+        self.leadlord_ready && self.transcript.contains("**[")
     }
 
     /// Whether an email can be written for this meeting: it has none yet,

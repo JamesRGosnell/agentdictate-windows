@@ -742,6 +742,12 @@ impl CopilotSettings {
         self.fast_models.insert(self.provider, model.into());
     }
 
+    /// Whether Leadlord's HQ tool is set up, whichever brain answers draw on.
+    #[must_use]
+    pub fn has_leadlord(&self) -> bool {
+        !self.leadlord_brain_cli.trim().is_empty()
+    }
+
     /// A copy safe to log or render: API keys are reduced to presence.
     #[must_use]
     pub fn redacted(&self) -> Self {
@@ -1437,6 +1443,8 @@ pub enum CopilotAction {
     CopyText(String),
     /// Opens the follow-up email as a draft in the user's mail app.
     DraftEmail,
+    /// Sends the finished meeting to Leadlord HQ.
+    SendToLeadlord,
     /// Rewrites an answer's line to say, `text`, in a style.
     Rewrite {
         id: u64,
@@ -1469,6 +1477,16 @@ pub fn format_offset(at_ms: u64) -> String {
     } else {
         format!("{minutes}:{seconds:02}")
     }
+}
+
+/// Reads a time [`format_offset`] wrote, to the second.
+fn parse_offset(text: &str) -> Option<u64> {
+    text.trim()
+        .split(':')
+        .try_fold(0u64, |seconds, part| {
+            seconds.checked_mul(60)?.checked_add(part.parse().ok()?)
+        })?
+        .checked_mul(1_000)
 }
 
 /// Renders the most recent transcript within `max_chars`, oldest first.
@@ -2263,7 +2281,49 @@ impl MeetingNotes {
     }
 }
 
+/// A line of a saved transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpokenLine {
+    pub at_ms: u64,
+    /// As the notes name them: "You", "Them", "Them A", or a name.
+    pub speaker: String,
+    pub text: String,
+}
+
 impl MeetingNotes {
+    /// The transcript's lines, as [`meeting_notes_with`] wrote them.
+    #[must_use]
+    pub fn spoken_lines(&self) -> Vec<SpokenLine> {
+        let mut lines: Vec<SpokenLine> = Vec::new();
+        for line in self.transcript.lines().map(str::trim) {
+            let spoken = line.strip_prefix("**[").and_then(|rest| {
+                let (at, rest) = rest.split_once("] ")?;
+                let (speaker, text) = rest.split_once(":** ")?;
+                Some(SpokenLine {
+                    at_ms: parse_offset(at)?,
+                    speaker: speaker.to_owned(),
+                    text: text.to_owned(),
+                })
+            });
+            match (spoken, lines.last_mut()) {
+                (Some(spoken), _) => lines.push(spoken),
+                // Text that ran over several lines.
+                (None, Some(last)) if !line.is_empty() => {
+                    last.text.push(' ');
+                    last.text.push_str(line);
+                }
+                _ => {}
+            }
+        }
+        lines
+    }
+
+    /// How long the meeting was.
+    #[must_use]
+    pub fn duration_ms(&self) -> Option<u64> {
+        parse_offset(&self.duration)
+    }
+
     /// The summary's opening sentence, for lists of meetings.
     #[must_use]
     pub fn overview(&self) -> String {
@@ -2994,6 +3054,48 @@ mod tests {
             "Correction: It's $59."
         );
         assert_eq!(combined_answer("", "Full answer."), "Full answer.");
+    }
+
+    #[test]
+    fn a_saved_transcript_reads_back_line_by_line() {
+        let line = |id, speaker, at_ms, text: &str| TranscriptLine {
+            id,
+            speaker,
+            text: text.into(),
+            at_ms,
+            voice: None,
+        };
+        let markdown = meeting_notes_markdown(
+            "Pilot",
+            "2026-12-02 16:00",
+            3_725_900,
+            None,
+            &[
+                line(1, Speaker::Them, 400, "Two things:\nprice, and timing."),
+                line(2, Speaker::Me, 3_725_000, "Agreed: **January** it is."),
+            ],
+            &VoiceNames::new(),
+            &[],
+        );
+        let notes = parse_meeting_notes(&markdown);
+        assert_eq!(notes.duration_ms(), Some(3_725_000));
+        assert_eq!(
+            notes.spoken_lines(),
+            [
+                SpokenLine {
+                    at_ms: 0,
+                    speaker: "Them".into(),
+                    text: "Two things: price, and timing.".into(),
+                },
+                SpokenLine {
+                    at_ms: 3_725_000,
+                    speaker: "You".into(),
+                    text: "Agreed: **January** it is.".into(),
+                },
+            ]
+        );
+        assert!(MeetingNotes::default().spoken_lines().is_empty());
+        assert_eq!(MeetingNotes::default().duration_ms(), None);
     }
 
     #[test]

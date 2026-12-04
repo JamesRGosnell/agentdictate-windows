@@ -163,7 +163,7 @@ fn leadlord(entry: &str, token: &str, query: &str) -> anyhow::Result<String> {
     )
 }
 
-fn configured_command(entry: &str, token: &str, args: &[&str]) -> std::process::Command {
+pub(super) fn configured_command(entry: &str, token: &str, args: &[&str]) -> std::process::Command {
     use std::process::{Command, Stdio};
     let mut command = Command::new("node");
     command
@@ -198,30 +198,51 @@ fn configured_command(entry: &str, token: &str, args: &[&str]) -> std::process::
 }
 
 fn command(entry: &str, token: &str, args: &[&str]) -> anyhow::Result<Value> {
-    use std::time::Instant;
-    let mut child = configured_command(entry, token, args)
-        .spawn()
-        .context("Leadlord Brain CLI could not start.")?;
-    let stdout = child
-        .stdout
-        .take()
-        .context("Leadlord output is unavailable.")?;
+    let finished = run(
+        configured_command(entry, token, args),
+        Duration::from_secs(5),
+    )?;
+    if !finished.status.success() {
+        bail!("Leadlord Brain is unavailable. Check its CLI installation and sign-in.");
+    }
+    decode(finished.stdout.as_slice())
+}
+
+/// Runs the HQ CLI to its end, or stops it after `timeout`. Output past what
+/// a response may hold is dropped.
+pub(super) fn run(
+    mut command: std::process::Command,
+    timeout: Duration,
+) -> anyhow::Result<std::process::Output> {
     // Drain concurrently so a full pipe cannot deadlock the child.
-    let output = std::thread::spawn(move || decode(stdout));
-    let started = Instant::now();
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.by_ref().take(MAX_RESPONSE + 1).read_to_end(&mut bytes);
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            bytes
+        })
+    }
+    let mut child = command
+        .spawn()
+        .context("Leadlord's HQ tool could not start.")?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let started = std::time::Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                bail!("Leadlord Brain is unavailable. Check its CLI installation and sign-in.");
-            }
-            return output
-                .join()
-                .map_err(|_| anyhow::anyhow!("Leadlord output failed."))?;
+            return Ok(std::process::Output {
+                status,
+                stdout: stdout.join().unwrap_or_default(),
+                stderr: stderr.join().unwrap_or_default(),
+            });
         }
-        if started.elapsed() > Duration::from_secs(5) {
+        if started.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Leadlord Brain timed out.");
+            bail!("Leadlord HQ timed out.");
         }
         std::thread::sleep(Duration::from_millis(20));
     }

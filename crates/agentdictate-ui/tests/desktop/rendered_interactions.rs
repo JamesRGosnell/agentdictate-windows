@@ -1180,6 +1180,7 @@ fn meetings_model(selected: bool) -> ShellViewModel {
         promises: note.promises.clone(),
         my_notes: "- [1:05] they renew in March".to_owned(),
         scorecard: "- **You spoke:** 42% of the words (420 of 1000)".to_owned(),
+        leadlord_ready: false,
     });
     ShellViewModel::from_snapshot(
         Route::Meetings,
@@ -1442,6 +1443,8 @@ fn an_opened_meeting_drafts_its_email_and_deletes_only_once_confirmed(cx: &mut T
     let id = "2026-10-13 0900 Pilot planning.md".to_owned();
     // With an email there is nothing left to write.
     assert!(!harness.has("meetings-write-email-2026-10-13 0900 Pilot planning.md"));
+    // Leadlord is not set up here.
+    assert!(!harness.has("meetings-send-leadlord-2026-10-13 0900 Pilot planning.md"));
     harness.click("meetings-draft-email-2026-10-13 0900 Pilot planning.md");
     assert!(harness.has("meetings-feedback"));
     harness.click("meetings-delete-2026-10-13 0900 Pilot planning.md");
@@ -1457,6 +1460,41 @@ fn an_opened_meeting_drafts_its_email_and_deletes_only_once_confirmed(cx: &mut T
             WorkspaceAction::DeleteMeeting { id },
         ]
     );
+}
+
+#[gpui::test]
+fn a_meeting_goes_to_leadlord_only_once_confirmed(cx: &mut TestAppContext) {
+    let id = "2026-10-13 0900 Pilot planning.md".to_owned();
+    let send = "meetings-send-leadlord-2026-10-13 0900 Pilot planning.md";
+    let mut model = meetings_model(true);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    model
+        .workspace
+        .meetings
+        .selected
+        .as_mut()
+        .unwrap()
+        .leadlord_ready = true;
+    let workspace = model.workspace.clone();
+    let captured = Arc::clone(&sent);
+    let mut harness = Harness::open_model_with_actions(
+        cx,
+        size(px(1_100.), px(780.)),
+        model,
+        Arc::new(move |action| {
+            captured.lock().unwrap().push(action);
+            Ok(workspace.clone())
+        }),
+    );
+    harness.click(send);
+    assert!(sent.lock().unwrap().is_empty(), "one click only asks");
+    assert!(harness.has("meetings-feedback"));
+    harness.click("confirm-meetings-send-leadlord-2026-10-13 0900 Pilot planning.md");
+    assert_eq!(
+        sent.lock().unwrap().as_slice(),
+        [WorkspaceAction::SendMeetingToLeadlord { id }]
+    );
+    assert!(harness.has("meetings-feedback"));
 }
 
 #[gpui::test]

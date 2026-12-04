@@ -37,6 +37,12 @@ fn main() {
     // The "welcome" state shows the first-run welcome; others are past it.
     let settings = CopilotSettings {
         onboarded: state != "welcome",
+        // The wrap-up is at its fullest with Leadlord set up.
+        leadlord_brain_cli: if state == "wrapup" {
+            "C:/leadlord/index.ts".to_owned()
+        } else {
+            String::new()
+        },
         ..CopilotSettings::default()
     };
     let mut model = CopilotViewModel::new(settings, now - 754_000);
@@ -258,6 +264,7 @@ fn main() {
                                 my_notes: String::new(),
                                 scorecard: "- **You spoke:** 44% of the words (880 of 2000)".into(),
                                 transcript: "**[0:04] Dana Ruiz:** Thanks for making time. We're evaluating dictation tools for about two hundred engineers.\n\n**[0:11] You:** Great, happy to walk you through it.".into(),
+                                leadlord_ready: true,
                             }),
                             notes,
                             answer: None,

@@ -174,10 +174,21 @@ impl SettingsShell {
     ) {
         if self.routes.pending_destructive_action.as_ref() == Some(&action) {
             self.routes.pending_destructive_action = None;
-            self.emit_workspace_action(action, cx);
+            if matches!(action, WorkspaceAction::SendMeetingToLeadlord { .. }) {
+                self.emit_workspace_action_while(
+                    action,
+                    "Sending to Leadlord\u{2026}".to_owned(),
+                    "Sent. The recap follows in HQ's Meetings, Discord, and the Brain.".to_owned(),
+                    cx,
+                );
+            } else {
+                self.emit_workspace_action(action, cx);
+            }
         } else {
             let feedback = if matches!(action, WorkspaceAction::DeleteMeeting { .. }) {
                 "Click Confirm delete to move this meeting's notes to the Recycle Bin, or continue elsewhere to cancel."
+            } else if matches!(action, WorkspaceAction::SendMeetingToLeadlord { .. }) {
+                "Click Confirm send to share this whole conversation with everyone at Leadlord, or continue elsewhere to cancel."
             } else {
                 "Click Confirm delete to permanently remove this item, or continue elsewhere to cancel."
             };

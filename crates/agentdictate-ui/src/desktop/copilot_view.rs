@@ -324,6 +324,8 @@ pub struct CopilotWindow {
     panel_open: bool,
     /// The panel opened by itself for an alert and shows only that.
     alert_alone: bool,
+    /// Send to Leadlord was clicked once and waits for a second click.
+    confirm_leadlord: bool,
     prompting: Option<Prompting>,
     /// When the bar began changing between its controls and a line.
     morph: Option<Instant>,
@@ -569,6 +571,7 @@ impl CopilotWindow {
             // the meeting as possible; content opens the panel.
             panel_open: false,
             alert_alone: false,
+            confirm_leadlord: false,
             prompting: None,
             morph: None,
             controls_width: COPILOT_WIDTH / 2.0,
@@ -3421,6 +3424,27 @@ impl CopilotWindow {
                         })),
                 )
             })
+            .when(self.model.settings.has_leadlord(), |row| {
+                let confirm = self.confirm_leadlord;
+                row.child(
+                    chip("copilot-send-leadlord", confirm)
+                        .debug_selector(|| "copilot-send-leadlord".to_owned())
+                        .child(if confirm {
+                            "Confirm send"
+                        } else {
+                            "Send to Leadlord"
+                        })
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            // It shares the whole conversation, so one stray
+                            // click is not enough.
+                            if this.confirm_leadlord {
+                                this.act(CopilotAction::SendToLeadlord);
+                            }
+                            this.confirm_leadlord = !this.confirm_leadlord;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 chip("copilot-open-notes", false)
                     .debug_selector(|| "copilot-open-notes".to_owned())
@@ -3430,14 +3454,17 @@ impl CopilotWindow {
                         this.act(CopilotAction::OpenNotes);
                     })),
             )
-            .child(
-                chip("copilot-open-notes-folder", false)
-                    .child(icon("folder", 12., MUTED))
-                    .child("Notes folder")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
-                        this.act(CopilotAction::OpenNotesFolder);
-                    })),
-            )
+            // The row has no room for both; the Meetings page opens the folder.
+            .when(!self.model.settings.has_leadlord(), |row| {
+                row.child(
+                    chip("copilot-open-notes-folder", false)
+                        .child(icon("folder", 12., MUTED))
+                        .child("Notes folder")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                            this.act(CopilotAction::OpenNotesFolder);
+                        })),
+                )
+            })
             .child(div().flex_1())
             .child(
                 chip("copilot-done", true)

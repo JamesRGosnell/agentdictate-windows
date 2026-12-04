@@ -535,6 +535,15 @@ fn detail_view(
         id: detail.id.clone(),
     };
     let write_email_selector = write_email.selector();
+    let send = WorkspaceAction::SendMeetingToLeadlord {
+        id: detail.id.clone(),
+    };
+    let send_pending = pending_destructive_action.as_ref() == Some(&send);
+    let send_selector = if send_pending {
+        format!("confirm-{}", send.selector())
+    } else {
+        send.selector()
+    };
     let delete = WorkspaceAction::DeleteMeeting {
         id: detail.id.clone(),
     };
@@ -634,6 +643,22 @@ fn detail_view(
                                     Route::Meetings,
                                     "Copied. Paste it into your email.".to_owned(),
                                 );
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(detail.can_send_to_leadlord(), |row| {
+                    row.child(
+                        action_button(SharedString::from(send_selector.clone()))
+                            .debug_selector(move || send_selector)
+                            .small()
+                            .label(if send_pending {
+                                "Confirm send"
+                            } else {
+                                "Send to Leadlord"
+                            })
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.request_destructive_action(send.clone(), cx);
                                 cx.notify();
                             })),
                     )

@@ -63,6 +63,10 @@ pub enum WorkspaceAction {
     WriteMeetingEmail {
         id: String,
     },
+    /// Sends a saved meeting, transcript included, to Leadlord HQ.
+    SendMeetingToLeadlord {
+        id: String,
+    },
     /// Moves a saved meeting's notes to the Recycle Bin.
     DeleteMeeting {
         id: String,
@@ -101,6 +105,7 @@ impl WorkspaceAction {
             Self::OpenMeetingFile { id } => format!("meetings-open-file-{id}"),
             Self::DraftMeetingEmail { id } => format!("meetings-draft-email-{id}"),
             Self::WriteMeetingEmail { id } => format!("meetings-write-email-{id}"),
+            Self::SendMeetingToLeadlord { id } => format!("meetings-send-leadlord-{id}"),
             Self::DeleteMeeting { id } => format!("meetings-delete-{id}"),
             Self::AskMeetings { .. } => "meetings-ask".to_owned(),
             Self::SetMeetingPromise { id, index, .. } => format!("meetings-promise-{id}-{index}"),

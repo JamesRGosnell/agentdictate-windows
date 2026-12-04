@@ -327,6 +327,32 @@ fn the_wrap_up_drafts_the_follow_up_email(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_wrap_up_sends_the_meeting_to_leadlord_on_a_second_click(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    harness.send(CopilotEvent::Ending);
+    harness.send(CopilotEvent::NotesSaved {
+        path: "C:/notes/meeting.md".into(),
+        summary: Some("Agreed on a pilot.".into()),
+        follow_up: Some("Subject: Pilot\n\nHi Sam,".into()),
+        quiet: false,
+    });
+    assert!(!harness.has("copilot-send-leadlord"), "not set up");
+    harness.send(CopilotEvent::Settings(Box::new(CopilotSettings {
+        leadlord_brain_cli: "C:/leadlord/index.ts".into(),
+        ..CopilotSettings::default()
+    })));
+    harness.click("copilot-send-leadlord");
+    assert!(harness.actions().is_empty(), "one click only asks");
+    harness.click("copilot-send-leadlord");
+    // Every button still fits beside it.
+    harness.click("copilot-done");
+    assert_eq!(
+        harness.actions(),
+        vec![CopilotAction::SendToLeadlord, CopilotAction::End]
+    );
+}
+
+#[gpui::test]
 fn settings_show_the_knowledge_and_what_cannot_be_read(cx: &mut TestAppContext) {
     let mut harness = Harness::open(cx);
     harness.click("copilot-settings");

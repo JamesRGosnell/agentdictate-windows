@@ -63,6 +63,8 @@ pub enum WorkspaceError {
     MeetingsAsk(String),
     #[error("the email was not written. {0}")]
     MeetingsEmail(String),
+    #[error("the meeting was not sent. {0}")]
+    MeetingsLeadlord(String),
     #[error(transparent)]
     DeliveryFocus(#[from] agentdictate_runtime::ExternalError),
     #[error("daemon returned unrelated data for a history request")]
@@ -83,12 +85,24 @@ pub type MeetingsAsker = Arc<dyn Fn(&str) -> Result<String, String> + Send + Syn
 pub type MeetingEmailWriter =
     Arc<dyn Fn(&agentdictate_core::MeetingNotes) -> Result<String, String> + Send + Sync>;
 
+/// Sends a saved meeting, given its id and its notes.
+pub type MeetingSender =
+    Arc<dyn Fn(&str, &agentdictate_core::MeetingNotes) -> Result<(), String> + Send + Sync>;
+
+/// Sends saved meetings to Leadlord HQ, once the user has set it up.
+#[derive(Clone)]
+pub struct LeadlordLink {
+    pub ready: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub send: MeetingSender,
+}
+
 pub struct WorkspaceClient {
     runtime_directory: PathBuf,
     meetings_dir: Option<PathBuf>,
     remove_note: NoteRemover,
     asker: Option<MeetingsAsker>,
     email_writer: Option<MeetingEmailWriter>,
+    leadlord: Option<LeadlordLink>,
     next_request_id: AtomicU64,
     request_gate: Mutex<()>,
     state: Mutex<WorkspaceClientState>,
@@ -111,6 +125,7 @@ impl WorkspaceClient {
             remove_note: crate::meetings::recycle,
             asker: None,
             email_writer: None,
+            leadlord: None,
             next_request_id: AtomicU64::new(10_000),
             request_gate: Mutex::new(()),
             state: Mutex::new(WorkspaceClientState {
@@ -137,6 +152,13 @@ impl WorkspaceClient {
     /// write their emails, with the copilot's own engine and settings.
     #[must_use]
     pub fn with_copilot(mut self, paths: crate::AppPaths) -> Self {
+        let (ready_paths, send_paths) = (paths.clone(), paths.clone());
+        self.leadlord = Some(LeadlordLink {
+            ready: Arc::new(move || crate::copilot::leadlord_ready(&ready_paths)),
+            send: Arc::new(move |id, notes| {
+                crate::copilot::send_to_leadlord(&send_paths, id, notes)
+            }),
+        });
         let email_paths = paths.clone();
         self.email_writer = Some(Arc::new(move |notes| {
             crate::copilot::write_follow_up(&email_paths, notes)
@@ -159,6 +181,24 @@ impl WorkspaceClient {
     pub fn with_meeting_email_writer(mut self, writer: MeetingEmailWriter) -> Self {
         self.email_writer = Some(writer);
         self
+    }
+
+    /// Sends saved meetings to Leadlord HQ through `link`.
+    #[must_use]
+    pub fn with_leadlord(mut self, link: LeadlordLink) -> Self {
+        self.leadlord = Some(link);
+        self
+    }
+
+    /// One saved meeting as the page shows it.
+    fn meeting_detail(
+        &self,
+        folder: &std::path::Path,
+        id: &str,
+    ) -> Option<agentdictate_ui::MeetingDetailViewModel> {
+        let mut detail = crate::meetings::open(folder, id)?;
+        detail.leadlord_ready = self.leadlord.as_ref().is_some_and(|link| (link.ready)());
+        Some(detail)
     }
 
     /// The presentation of the cached state. Every response goes through it,
@@ -184,7 +224,7 @@ impl WorkspaceClient {
     /// is the one open, on the page.
     fn reread_meeting(&self, folder: &std::path::Path, id: &str) -> Result<(), WorkspaceError> {
         self.rescan_meetings()?;
-        let detail = crate::meetings::open(folder, id);
+        let detail = self.meeting_detail(folder, id);
         let mut state = self.lock_state()?;
         if state
             .meetings
@@ -214,7 +254,7 @@ impl WorkspaceClient {
             WorkspaceAction::OpenMeeting { id } => {
                 let detail = folder
                     .as_deref()
-                    .and_then(|folder| crate::meetings::open(folder, &id))
+                    .and_then(|folder| self.meeting_detail(folder, &id))
                     .ok_or(WorkspaceError::MeetingNotFound)?;
                 self.lock_state()?.meetings.selected = Some(detail);
             }
@@ -270,6 +310,18 @@ impl WorkspaceClient {
                 }
                 self.reread_meeting(&folder, &id)?;
             }
+            WorkspaceAction::SendMeetingToLeadlord { id } => {
+                let notes = folder
+                    .as_deref()
+                    .and_then(|folder| crate::meetings::read(folder, &id))
+                    .ok_or(WorkspaceError::MeetingNotFound)?;
+                let link = self.leadlord.as_ref().ok_or_else(|| {
+                    WorkspaceError::MeetingsLeadlord(
+                        "Sending to Leadlord is not available here.".to_owned(),
+                    )
+                })?;
+                (link.send)(&id, &notes).map_err(WorkspaceError::MeetingsLeadlord)?;
+            }
             WorkspaceAction::DeleteMeeting { id } => {
                 let file = folder
                     .as_deref()
@@ -319,6 +371,7 @@ impl WorkspaceClient {
                 | WorkspaceAction::OpenMeetingFile { .. }
                 | WorkspaceAction::DraftMeetingEmail { .. }
                 | WorkspaceAction::WriteMeetingEmail { .. }
+                | WorkspaceAction::SendMeetingToLeadlord { .. }
                 | WorkspaceAction::DeleteMeeting { .. }
                 | WorkspaceAction::AskMeetings { .. }
                 | WorkspaceAction::SetMeetingPromise { .. }
@@ -449,6 +502,7 @@ impl WorkspaceClient {
             | WorkspaceAction::OpenMeetingFile { .. }
             | WorkspaceAction::DraftMeetingEmail { .. }
             | WorkspaceAction::WriteMeetingEmail { .. }
+            | WorkspaceAction::SendMeetingToLeadlord { .. }
             | WorkspaceAction::DeleteMeeting { .. }
             | WorkspaceAction::AskMeetings { .. }
             | WorkspaceAction::SetMeetingPromise { .. } => {
@@ -1017,6 +1071,51 @@ mod tests {
             assert!(detail.transcript.contains("Hello"));
         }
         assert_eq!(*asked.lock().unwrap(), ["Agreed on a pilot."]);
+    }
+
+    #[test]
+    fn a_saved_meeting_is_sent_to_leadlord_once_it_is_set_up() {
+        let folder = tempdir().unwrap();
+        let id = "2026-12-02 1600 Pilot.md".to_owned();
+        std::fs::write(
+            folder.path().join(&id),
+            "# Pilot\n\n## Transcript\n\n**[0:00] Them:** Hello\n",
+        )
+        .unwrap();
+        let client =
+            WorkspaceClient::new(folder.path().join("runtime"), WorkspaceSnapshot::default())
+                .with_meetings_dir(folder.path().to_path_buf());
+        let open = WorkspaceAction::OpenMeeting { id: id.clone() };
+        let send = WorkspaceAction::SendMeetingToLeadlord { id: id.clone() };
+        let can_send = |client: &WorkspaceClient| {
+            let view = client.perform(open.clone()).unwrap();
+            view.meetings.selected.unwrap().can_send_to_leadlord()
+        };
+        assert!(!can_send(&client));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&sent);
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_ready = Arc::clone(&ready);
+        let client = client.with_leadlord(LeadlordLink {
+            ready: Arc::new(move || is_ready.load(Ordering::SeqCst)),
+            send: Arc::new(move |id, notes| {
+                let mut seen = seen.lock().unwrap();
+                seen.push((id.to_owned(), notes.title.clone()));
+                if seen.len() > 1 {
+                    return Err("It was deleted in HQ.".to_owned());
+                }
+                Ok(())
+            }),
+        });
+        assert!(!can_send(&client));
+        ready.store(true, Ordering::SeqCst);
+        assert!(can_send(&client));
+        client.perform(send.clone()).unwrap();
+        assert_eq!(*sent.lock().unwrap(), [(id, "Pilot".to_owned())]);
+        assert_eq!(
+            client.perform(send).unwrap_err().to_string(),
+            "the meeting was not sent. It was deleted in HQ."
+        );
     }
 
     #[test]

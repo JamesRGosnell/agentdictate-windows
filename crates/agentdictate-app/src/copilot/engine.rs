@@ -19,18 +19,18 @@ use std::{
 use agentdictate_core::{
     AlertKind, AnswerStatus, BrainSource, CallView, ChecklistItem, CopilotAction, CopilotAlert,
     CopilotEffort, CopilotEvent, CopilotInsights, CopilotProvider, CopilotSettings, EmailDraft,
-    Grounding, HeardSpan, INSTANT_GUIDANCE, JUDGE_TRANSCRIPT_CHARS, ListenState, ModelChoice,
-    NotesExtras, QuickAction, RewriteEngine, RewriteStyle, Scorecard, Speaker, SpeakerLabels,
-    TranscriptLine, TurnContext, answer_system_prompt, answer_user_prompt, asked_again,
-    call_view_system_prompt, call_view_user_prompt, combined_answer, detected_question_instruction,
-    insights_system_prompt, insights_user_prompt_with, is_echo_of, judge_transcript, kept_talking,
-    language_name, meeting_checklist, meeting_notes_with, mentions_name, notes_prompt,
-    only_listening, parse_call_view, parse_insights, parse_self_check, parse_translation,
-    question_pause_ms, render_transcript, researched_guidance, rewrite_instruction,
-    self_check_system_prompt, self_check_user_prompt, since_user_spoke_ms, split_follow_up,
-    split_grounding, states_a_figure, translation_system_prompt, turn_candidate,
-    turn_judge_system_prompt, turn_judge_user_prompt, turn_likely_question, typed_note,
-    typed_question_instruction, utterance_similarity,
+    Grounding, HeardSpan, INSTANT_GUIDANCE, JUDGE_TRANSCRIPT_CHARS, ListenState, MeetingNotes,
+    ModelChoice, NotesExtras, QuickAction, RewriteEngine, RewriteStyle, Scorecard, Speaker,
+    SpeakerLabels, TranscriptLine, TurnContext, answer_system_prompt, answer_user_prompt,
+    asked_again, call_view_system_prompt, call_view_user_prompt, combined_answer,
+    detected_question_instruction, insights_system_prompt, insights_user_prompt_with, is_echo_of,
+    judge_transcript, kept_talking, language_name, meeting_checklist, meeting_notes_with,
+    mentions_name, notes_prompt, only_listening, parse_call_view, parse_insights,
+    parse_meeting_notes, parse_self_check, parse_translation, question_pause_ms, render_transcript,
+    researched_guidance, rewrite_instruction, self_check_system_prompt, self_check_user_prompt,
+    since_user_spoke_ms, split_follow_up, split_grounding, states_a_figure,
+    translation_system_prompt, turn_candidate, turn_judge_system_prompt, turn_judge_user_prompt,
+    turn_likely_question, typed_note, typed_question_instruction, utterance_similarity,
 };
 
 use agentdictate_core::ENDED_TURN_PAUSE_MS;
@@ -300,10 +300,14 @@ pub(crate) struct Services {
     pub fetch: Fetcher,
     /// Sends a finished meeting, as JSON, to an address.
     pub post: Poster,
+    /// Sends a saved meeting to Leadlord HQ, by its notes file's name.
+    pub leadlord: LeadlordSender,
 }
 
 pub(crate) type Fetcher = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 pub(crate) type Poster = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+pub(crate) type LeadlordSender =
+    Arc<dyn Fn(&CopilotSettings, &str, &MeetingNotes) -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HotkeyCommand {
@@ -609,6 +613,8 @@ pub(crate) struct Engine {
     notes_path: Option<PathBuf>,
     /// The follow-up email written with the notes.
     follow_up_email: Option<EmailDraft>,
+    /// The meeting on its way to Leadlord.
+    sending: Option<std::thread::JoinHandle<()>>,
     next_answer: u64,
     /// The newest answer in progress.
     active_answer: Option<ActiveAnswer>,
@@ -715,6 +721,7 @@ impl Engine {
             primed: false,
             notes_path: None,
             follow_up_email: None,
+            sending: None,
             next_answer: 1,
             active_answer: None,
             background: Vec::new(),
@@ -1285,6 +1292,7 @@ impl Engine {
                     }));
                 }
             }
+            CopilotAction::SendToLeadlord => self.send_to_leadlord(),
             CopilotAction::Rewrite { id, style, text } => self.rewrite(id, style, &text),
             CopilotAction::KeepVersion { id, text } => self.keep_version(id, text),
             CopilotAction::NameSpeaker { voice, name } => {
@@ -3915,6 +3923,46 @@ impl Engine {
             Err(error) => tracing::error!(%error, "could not save meeting notes"),
         }
         (self.ui)(CopilotEvent::Exit);
+        // The process ends with this: a meeting on its way out goes first.
+        if let Some(sending) = self.sending.take() {
+            let _ = sending.join();
+        }
+    }
+
+    /// Sends the saved meeting to Leadlord HQ, once at a time.
+    fn send_to_leadlord(&mut self) {
+        if self
+            .sending
+            .as_ref()
+            .is_some_and(|sending| !sending.is_finished())
+        {
+            return;
+        }
+        let Some(path) = &self.notes_path else {
+            return;
+        };
+        let (Some(id), Ok(markdown)) = (
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
+            std::fs::read_to_string(path),
+        ) else {
+            (self.ui)(CopilotEvent::Notice("The notes could not be read".into()));
+            return;
+        };
+        (self.ui)(CopilotEvent::Notice("Sending to Leadlord\u{2026}".into()));
+        let send = Arc::clone(&self.services.leadlord);
+        let settings = self.settings.clone();
+        let ui = Arc::clone(&self.ui);
+        self.sending = std::thread::Builder::new()
+            .name("copilot-leadlord".into())
+            .spawn(move || {
+                let result = send(&settings, &id, &parse_meeting_notes(&markdown));
+                ui(CopilotEvent::Notice(match result {
+                    Ok(()) => "Sent to Leadlord. Its recap follows in HQ".into(),
+                    Err(error) => error,
+                }));
+            })
+            .ok();
     }
 
     /// Keeps the wrap-up open for copying the follow-up and opening the
@@ -3933,6 +3981,7 @@ impl Engine {
                 Ok(EngineMsg::Action(
                     action @ (CopilotAction::CopyText(_)
                     | CopilotAction::DraftEmail
+                    | CopilotAction::SendToLeadlord
                     | CopilotAction::OpenNotes
                     | CopilotAction::OpenNotesFolder
                     | CopilotAction::KeepOpen
@@ -4288,6 +4337,7 @@ mod tests {
             account_name: "Jamie".into(),
             fetch: Arc::new(|_| Err("no calendar in tests".into())),
             post: Arc::new(|_, _| Ok(())),
+            leadlord: Arc::new(|_, _, _| panic!("Leadlord must be mocked explicitly")),
         };
         let engine = Engine::new(
             services,
@@ -6094,6 +6144,53 @@ mod tests {
             opened,
             ["mailto:?subject=Follow-up&body=Hi%20Sam%2C%0D%0A%0D%0AThanks%20for%20today."]
         );
+    }
+
+    #[test]
+    fn the_wrap_up_sends_the_saved_meeting_to_leadlord_before_the_copilot_ends() {
+        let (mut engine, incoming, events, _requests, _directory) =
+            harness(CopilotSettings::default());
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&sent);
+        engine.services.leadlord = Arc::new(move |_, id, notes| {
+            // Still on its way when the user closes the wrap-up.
+            std::thread::sleep(Duration::from_millis(100));
+            seen.lock()
+                .unwrap()
+                .push((id.to_owned(), notes.spoken_lines().len()));
+            Ok(())
+        });
+        for (index, text) in ["Can we start small?", "Yes.", "Great."]
+            .into_iter()
+            .enumerate()
+        {
+            engine.publish(TranscriptLine {
+                id: index as u64 + 1,
+                speaker: Speaker::Them,
+                text: text.into(),
+                at_ms: index as u64 * 2_000,
+                voice: None,
+            });
+        }
+        for message in [
+            EngineMsg::ShowRequested,
+            EngineMsg::Action(CopilotAction::SendToLeadlord),
+            // A second click while it is being sent sends nothing more.
+            EngineMsg::Action(CopilotAction::SendToLeadlord),
+            EngineMsg::Action(CopilotAction::End),
+        ] {
+            engine.messages.send(message).unwrap();
+        }
+        engine.finish(&incoming, false);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].0.ends_with(".md"), "{}", sent[0].0);
+        assert_eq!(sent[0].1, 3);
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            CopilotEvent::Notice(notice) if notice.starts_with("Sent to Leadlord")
+        )));
     }
 
     #[test]

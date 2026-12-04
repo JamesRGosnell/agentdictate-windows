@@ -20,6 +20,7 @@ mod engine;
 mod follow_up;
 mod journal;
 mod knowledge;
+mod leadlord;
 mod live;
 mod meeting;
 mod names;
@@ -354,6 +355,21 @@ pub(crate) fn write_follow_up(
     _notes: &agentdictate_core::MeetingNotes,
 ) -> Result<String, String> {
     Err("Writing emails is available on Windows.".into())
+}
+
+/// Whether the user has set Leadlord up, so meetings can be sent to it.
+pub(crate) fn leadlord_ready(paths: &crate::AppPaths) -> bool {
+    store::load(&store::settings_path(&paths.config_file)).has_leadlord()
+}
+
+/// Sends a saved meeting to Leadlord HQ, for the Meetings page.
+pub(crate) fn send_to_leadlord(
+    paths: &crate::AppPaths,
+    id: &str,
+    notes: &agentdictate_core::MeetingNotes,
+) -> Result<(), String> {
+    let settings = store::load(&store::settings_path(&paths.config_file));
+    leadlord::send(&settings, &account_name(), id, notes)
 }
 
 /// The OpenAI API key saved in the copilot's settings beside
@@ -778,11 +794,13 @@ fn session_services(
         account_name: account_name(),
         fetch: Arc::new(fetch_text),
         post: Arc::new(post_json),
+        leadlord: Arc::new(|settings, id, notes| {
+            leadlord::send(settings, &account_name(), id, notes)
+        }),
     })
 }
 
 /// The user's given name as the computer's account has it.
-#[cfg(windows)]
 fn account_name() -> String {
     let name = std::env::var("USERNAME").unwrap_or_default();
     let name = name
