@@ -1651,6 +1651,7 @@ impl Grounding {
 /// held back so it never shows.
 #[must_use]
 pub fn split_grounding(draft: &str) -> (String, Option<Grounding>) {
+    let draft = &without_written_markers(draft);
     const MARKER: &str = "[from:";
     // ASCII lowercasing keeps byte offsets valid in the draft itself.
     let lower = draft.to_ascii_lowercase();
@@ -1681,6 +1682,129 @@ pub fn split_grounding(draft: &str) -> (String, Option<Grounding>) {
         }
     }
     (draft.to_owned(), None)
+}
+
+/// An answer the user wrote ahead of time for something the other side
+/// might say: a `## ` heading in a knowledge document that quotes them, and
+/// the text under it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrittenAnswer {
+    /// What it answers, as the heading puts it.
+    pub when: String,
+    pub text: String,
+}
+
+/// The written answers in a Markdown document: each `## ` heading that ends
+/// by quoting someone. A line wholly in parentheses is a note for the
+/// copilot, not something to say, and is left out.
+#[must_use]
+pub fn written_answers(markdown: &str) -> Vec<WrittenAnswer> {
+    let mut answers = Vec::new();
+    let mut current: Option<(String, Vec<&str>)> = None;
+    let mut finish = |current: Option<(String, Vec<&str>)>| {
+        if let Some((when, lines)) = current {
+            let text = lines.join("\n").trim().to_owned();
+            if !text.is_empty() {
+                answers.push(WrittenAnswer { when, text });
+            }
+        }
+    };
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        let level = trimmed.len() - trimmed.trim_start_matches('#').len();
+        if level > 0 && trimmed[level..].starts_with(' ') {
+            finish(current.take());
+            let heading = trimmed[level..].trim();
+            if level == 2 && heading.ends_with(['"', '\u{201d}']) {
+                current = Some((heading.to_owned(), Vec::new()));
+            }
+        } else if let Some((_, lines)) = current.as_mut()
+            && !(trimmed.starts_with('(') && trimmed.ends_with(')'))
+        {
+            lines.push(trimmed);
+        }
+    }
+    finish(current);
+    answers
+}
+
+const WRITTEN_MARKER: &str = "[say:";
+
+/// Added to the instant draft's request when the user has written answers:
+/// the model only picks one, and the user's own words are shown.
+#[must_use]
+pub fn written_answer_instruction(answers: &[WrittenAnswer]) -> String {
+    let list = answers
+        .iter()
+        .enumerate()
+        .map(|(index, answer)| format!("{}. {}", index + 1, answer.when))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "I wrote these answers ahead of time, each for something they might say. Their full text is in my \
+knowledge.\n{list}\nDecide this before anything else. If one of them is the right thing for me to say next, your entire reply is \
+its marker, such as {WRITTEN_MARKER} 2]: start with it, and never explain your choice or add anything, because I \
+read my own words. Choose by what they just said and where we are in the conversation: when they are answering \
+a question I just asked, choose the answer written for that reply. If none of them fits, ignore this list and \
+write the line as described below."
+    )
+}
+
+/// A draft with any written answer's marker taken out, including one still
+/// arriving at its end: a model that writes its own line sometimes adds one.
+fn without_written_markers(draft: &str) -> String {
+    let mut text = draft.to_owned();
+    while let Some(start) = text.to_ascii_lowercase().find(WRITTEN_MARKER) {
+        match text[start..].find(']') {
+            Some(end) => text.replace_range(start..start + end + 1, ""),
+            None => text.truncate(start),
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(length) = (1..WRITTEN_MARKER.len())
+        .rev()
+        .find(|length| lower.ends_with(&WRITTEN_MARKER[..*length]))
+    {
+        text.truncate(text.len() - length);
+    }
+    text.trim_end().to_owned()
+}
+
+/// What the start of an instant draft says about the written answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WrittenChoice {
+    /// Too little has arrived to tell.
+    Undecided,
+    /// The written answer at this index, counted from 0.
+    Chosen(usize),
+    /// The model is writing the line itself.
+    Own,
+}
+
+/// Reads the start of an instant draft for a written answer's marker.
+#[must_use]
+pub fn written_choice(draft: &str, count: usize) -> WrittenChoice {
+    // Models sometimes dress the marker in emphasis or quotes.
+    let start = draft
+        .trim_start()
+        .trim_start_matches(['*', '`', '"', '_', ' '])
+        .to_ascii_lowercase();
+    if start.is_empty()
+        || (start.len() < WRITTEN_MARKER.len() && WRITTEN_MARKER.starts_with(&start))
+    {
+        return WrittenChoice::Undecided;
+    }
+    let Some(rest) = start.strip_prefix(WRITTEN_MARKER) else {
+        return WrittenChoice::Own;
+    };
+    match rest.split_once(']') {
+        Some((number, _)) => match number.trim().parse::<usize>() {
+            Ok(number) if (1..=count).contains(&number) => WrittenChoice::Chosen(number - 1),
+            _ => WrittenChoice::Own,
+        },
+        None if rest.len() < 6 => WrittenChoice::Undecided,
+        None => WrittenChoice::Own,
+    }
 }
 
 /// What the researched answer says when the instant draft needs nothing more.
@@ -2788,6 +2912,59 @@ pub fn split_follow_up(summary: &str) -> (String, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn written_answers_are_the_quoted_headings_without_their_notes() {
+        let document = "# Playbook\n\n## How I sound\nShort sentences.\n\n\
+## \"We could build this ourselves\"\n(Steps 1 and 2.)\nTotally, I'm sure they could.\nIs somebody on it right now?\n\n\
+## After I asked: \u{201c}Not yet\u{201d}\n\n## \"What does it cost?\"\nAbout $300 a month.\n#1 reason: it's simple.\n### Detail\nNot part of it.\n\
+## The \"Pro\" plan\nA section, not an answer.\n";
+        assert_eq!(
+            written_answers(document),
+            vec![
+                WrittenAnswer {
+                    when: "\"We could build this ourselves\"".into(),
+                    text: "Totally, I'm sure they could.\nIs somebody on it right now?".into(),
+                },
+                WrittenAnswer {
+                    when: "\"What does it cost?\"".into(),
+                    text: "About $300 a month.\n#1 reason: it's simple.".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_written_answers_marker_is_read_as_it_streams() {
+        assert_eq!(written_choice("", 3), WrittenChoice::Undecided);
+        assert_eq!(written_choice(" [sa", 3), WrittenChoice::Undecided);
+        assert_eq!(written_choice("[say: 1", 3), WrittenChoice::Undecided);
+        assert_eq!(written_choice("[say: 2]", 3), WrittenChoice::Chosen(1));
+        assert_eq!(
+            written_choice("[SAY:3] and more", 3),
+            WrittenChoice::Chosen(2)
+        );
+        assert_eq!(written_choice("**[say: 2]**", 3), WrittenChoice::Chosen(1));
+        assert_eq!(written_choice("[say: 4]", 3), WrittenChoice::Own);
+        assert_eq!(
+            written_choice("[say: nothing fits here at all", 3),
+            WrittenChoice::Own
+        );
+        assert_eq!(written_choice("Sure, you could.", 3), WrittenChoice::Own);
+        assert_eq!(written_choice("[brackets]", 3), WrittenChoice::Own);
+        assert!(
+            written_answer_instruction(&written_answers("## \"Hi\"\nHello.")).contains("1. \"Hi\"")
+        );
+        // A marker added after a line of the model's own never shows.
+        assert_eq!(
+            split_grounding("Yes, for a while. [say: 3]\n[from: none]").0,
+            "Yes, for a while."
+        );
+        assert_eq!(
+            split_grounding("Yes, for a while. [sa").0,
+            "Yes, for a while."
+        );
+    }
 
     fn line(id: u64, speaker: Speaker, text: &str, at_ms: u64) -> TranscriptLine {
         TranscriptLine {

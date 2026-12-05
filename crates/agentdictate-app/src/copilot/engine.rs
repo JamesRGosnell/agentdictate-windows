@@ -21,16 +21,17 @@ use agentdictate_core::{
     CopilotEffort, CopilotEvent, CopilotInsights, CopilotProvider, CopilotSettings, EmailDraft,
     Grounding, HeardSpan, INSTANT_GUIDANCE, JUDGE_TRANSCRIPT_CHARS, ListenState, MeetingNotes,
     ModelChoice, NotesExtras, QuickAction, RewriteEngine, RewriteStyle, Scorecard, Speaker,
-    SpeakerLabels, TranscriptLine, TurnContext, answer_system_prompt, answer_user_prompt,
-    asked_again, call_view_system_prompt, call_view_user_prompt, combined_answer,
-    detected_question_instruction, insights_system_prompt, insights_user_prompt_with, is_echo_of,
-    judge_transcript, kept_talking, language_name, meeting_checklist, meeting_notes_with,
-    mentions_name, notes_prompt, only_listening, parse_call_view, parse_insights,
-    parse_meeting_notes, parse_self_check, parse_translation, question_pause_ms, render_transcript,
-    researched_guidance, rewrite_instruction, self_check_system_prompt, self_check_user_prompt,
-    since_user_spoke_ms, split_follow_up, split_grounding, states_a_figure,
-    translation_system_prompt, turn_candidate, turn_judge_system_prompt, turn_judge_user_prompt,
-    turn_likely_question, typed_note, typed_question_instruction, utterance_similarity,
+    SpeakerLabels, TranscriptLine, TurnContext, WrittenChoice, answer_system_prompt,
+    answer_user_prompt, asked_again, call_view_system_prompt, call_view_user_prompt,
+    combined_answer, detected_question_instruction, insights_system_prompt,
+    insights_user_prompt_with, is_echo_of, judge_transcript, kept_talking, language_name,
+    meeting_checklist, meeting_notes_with, mentions_name, notes_prompt, only_listening,
+    parse_call_view, parse_insights, parse_meeting_notes, parse_self_check, parse_translation,
+    question_pause_ms, render_transcript, researched_guidance, rewrite_instruction,
+    self_check_system_prompt, self_check_user_prompt, since_user_spoke_ms, split_follow_up,
+    split_grounding, states_a_figure, translation_system_prompt, turn_candidate,
+    turn_judge_system_prompt, turn_judge_user_prompt, turn_likely_question, typed_note,
+    typed_question_instruction, utterance_similarity, written_answer_instruction, written_choice,
 };
 
 use agentdictate_core::ENDED_TURN_PAUSE_MS;
@@ -2985,6 +2986,20 @@ impl Engine {
                 .join(" "),
         };
         let known = Arc::clone(&self.knowledge);
+        // Only a line to say may be one of the user's written answers: a
+        // recap or a fact-check is never replaced by one.
+        let written = Arc::new(
+            if matches!(
+                kind,
+                AnswerKind::Quick(QuickAction::WhatToSay)
+                    | AnswerKind::Detected { .. }
+                    | AnswerKind::Typed(_)
+            ) {
+                self.knowledge.written_answers().to_vec()
+            } else {
+                Vec::new()
+            },
+        );
         let brain = Arc::clone(&self.services.brain);
         let mut settings = self.settings.clone();
         if catch_up {
@@ -3050,14 +3065,21 @@ impl Engine {
                 let user =
                     answer_user_prompt(&transcript, &instruction, image.is_some(), &knowledge);
                 let instant_text = Arc::new(Mutex::new(String::new()));
+                // Set when the draft picked one of the user's written answers.
+                let chosen = Arc::new(AtomicBool::new(false));
                 let (instant_done, instant_finished) = mpsc::channel::<()>();
                 if instant {
                     let mut fast_settings = settings.clone();
                     fast_settings.set_answer_model(fast_model.clone());
+                    let choose = if written.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}\n\n", written_answer_instruction(&written))
+                    };
                     let request = AnswerRequest {
                         system: system.clone(),
                         user: format!(
-                            "{user}\n\n{}{INSTANT_GUIDANCE}",
+                            "{user}\n\n{choose}{}{INSTANT_GUIDANCE}",
                             settings.mode.instant_note()
                         ),
                         image_jpeg: image.clone(),
@@ -3085,19 +3107,25 @@ impl Engine {
                         let winner = Arc::clone(&winner);
                         let running = Arc::clone(&running);
                         let instant_done = instant_done.clone();
+                        let written = Arc::clone(&written);
+                        let chosen = Arc::clone(&chosen);
                         // Set when this draft lost the race or the answer
                         // was cancelled.
                         let stop = Arc::new(AtomicBool::new(false));
                         let _ = std::thread::Builder::new()
                             .name("copilot-instant".into())
                             .spawn(move || {
+                                // Held back until it is clear whether the
+                                // draft picks one of the user's own answers.
+                                let mut held = String::new();
+                                let mut deciding = !written.is_empty();
                                 let result = providers(&fast_settings).and_then(|provider| {
                                     provider.stream(&request, &stop, &mut |event| {
                                         if cancel.load(Ordering::Relaxed) {
                                             stop.store(true, Ordering::Relaxed);
                                             return;
                                         }
-                                        let StreamEvent::Text(delta) = event else {
+                                        let StreamEvent::Text(mut delta) = event else {
                                             return;
                                         };
                                         match winner.compare_exchange(
@@ -3119,12 +3147,50 @@ impl Engine {
                                             }
                                             Err(_) => {}
                                         }
+                                        if deciding {
+                                            held.push_str(&delta);
+                                            match written_choice(&held, written.len()) {
+                                                WrittenChoice::Undecided => return,
+                                                WrittenChoice::Chosen(index) => {
+                                                    deciding = false;
+                                                    held.clear();
+                                                    chosen.store(true, Ordering::Release);
+                                                    stop.store(true, Ordering::Relaxed);
+                                                    tracing::info!(
+                                                        answer_id = id,
+                                                        entry = index + 1,
+                                                        "copilot instant draft chose a written answer"
+                                                    );
+                                                    // The user's own words, and they are theirs.
+                                                    delta = format!(
+                                                        "{}\n[from: mine]",
+                                                        written[index].text
+                                                    );
+                                                }
+                                                WrittenChoice::Own => {
+                                                    deciding = false;
+                                                    delta = std::mem::take(&mut held);
+                                                }
+                                            }
+                                        } else if chosen.load(Ordering::Acquire) {
+                                            return;
+                                        }
                                         if let Ok(mut text) = instant_text.lock() {
                                             text.push_str(&delta);
                                         }
                                         gate.send(CopilotEvent::InstantDelta { id, text: delta });
                                     })
                                 });
+                                // A draft too short to tell is shown as it is.
+                                if !held.trim().is_empty()
+                                    && winner.load(Ordering::Acquire) == racer
+                                    && !cancel.load(Ordering::Relaxed)
+                                {
+                                    if let Ok(mut text) = instant_text.lock() {
+                                        text.push_str(&held);
+                                    }
+                                    gate.send(CopilotEvent::InstantDelta { id, text: held });
+                                }
                                 let last = running.fetch_sub(1, Ordering::AcqRel) == 1;
                                 let first = winner.load(Ordering::Acquire);
                                 if let Err(error) = result
@@ -3165,6 +3231,20 @@ impl Engine {
                         id,
                         title,
                         text: String::new(),
+                    });
+                    return;
+                }
+                // The user's own words are said as written: research would
+                // only reword or second-guess them.
+                if chosen.load(Ordering::Acquire) && !draft.trim().is_empty() {
+                    gate.send(CopilotEvent::AnswerStatus {
+                        id,
+                        status: AnswerStatus::Done,
+                    });
+                    let _ = messages.send(EngineMsg::AnswerFinished {
+                        id,
+                        title,
+                        text: draft.trim().to_owned(),
                     });
                     return;
                 }
@@ -6035,6 +6115,148 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|request| request.user.contains("brain is unavailable"))
+        );
+    }
+
+    /// Instant drafts that start with `draft`, split into small pieces as a
+    /// stream delivers them; other requests are recorded and answered.
+    struct Drafting {
+        draft: &'static str,
+        requests: Arc<Mutex<Vec<AnswerRequest>>>,
+    }
+    impl AnswerProvider for Drafting {
+        fn stream(
+            &self,
+            request: &AnswerRequest,
+            cancel: &AtomicBool,
+            sink: &mut dyn FnMut(StreamEvent),
+        ) -> Result<(), String> {
+            self.requests.lock().unwrap().push(request.clone());
+            if request.user.contains(INSTANT_GUIDANCE) {
+                for piece in self.draft.as_bytes().chunks(3) {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    sink(StreamEvent::Text(
+                        String::from_utf8_lossy(piece).into_owned(),
+                    ));
+                }
+            } else {
+                sink(StreamEvent::Text("Researched.".into()));
+            }
+            sink(StreamEvent::Done);
+            Ok(())
+        }
+    }
+
+    fn written_answer_harness(draft: &'static str) -> Harness {
+        let harness = harness(CopilotSettings {
+            auto_answer: false,
+            live_insights: false,
+            ..CopilotSettings::default()
+        });
+        let (mut engine, incoming, events, requests, directory) = harness;
+        let knowledge = directory.path().join("knowledge");
+        std::fs::create_dir_all(&knowledge).unwrap();
+        std::fs::write(
+            knowledge.join("answers.md"),
+            "## \"What does it cost?\"\nAbout $300 a month.\n\n\
+## \"We could build this ourselves\"\n(Ask first.)\nSure, you could.\nHow long would it take you?\n",
+        )
+        .unwrap();
+        engine.load_knowledge();
+        let loaded = incoming.recv_timeout(Duration::from_secs(5)).unwrap();
+        engine.handle(loaded);
+        let recorded = Arc::clone(&requests);
+        engine.services.providers = Arc::new(move |_| {
+            Ok(Box::new(Drafting {
+                draft,
+                requests: Arc::clone(&recorded),
+            }) as Box<dyn AnswerProvider>)
+        });
+        (engine, incoming, events, requests, directory)
+    }
+
+    fn instant_text(events: &Arc<Mutex<Vec<CopilotEvent>>>) -> String {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                CopilotEvent::InstantDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_written_answer_chosen_by_the_draft_is_shown_word_for_word() {
+        let (mut engine, incoming, events, requests, _directory) =
+            written_answer_harness("[say: 2]\n[from: mine]");
+        engine.answer(AnswerKind::Quick(QuickAction::WhatToSay));
+        drain(&mut engine, &incoming);
+        assert_eq!(
+            instant_text(&events),
+            "Sure, you could.\nHow long would it take you?\n[from: mine]"
+        );
+        let requests = requests.lock().unwrap();
+        // Only the draft was asked for: nothing rewords the user's answer.
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.user.contains(INSTANT_GUIDANCE))
+        );
+        assert!(
+            requests[0]
+                .user
+                .contains("2. \"We could build this ourselves\"")
+        );
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            CopilotEvent::AnswerStatus {
+                status: AnswerStatus::Done,
+                ..
+            }
+        )));
+        assert_eq!(
+            engine.answers.last().map(|answer| answer.2.as_str()),
+            Some("Sure, you could.\nHow long would it take you?")
+        );
+    }
+
+    #[test]
+    fn a_recap_is_never_replaced_by_a_written_answer() {
+        let (mut engine, incoming, events, requests, _directory) =
+            written_answer_harness("[say: 2]");
+        engine.answer(AnswerKind::Quick(QuickAction::Recap));
+        drain(&mut engine, &incoming);
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| !request.user.contains("I wrote these answers ahead of time"))
+        );
+        assert!(!instant_text(&events).contains("Sure, you could."));
+    }
+
+    #[test]
+    fn a_draft_that_writes_its_own_line_loses_none_of_it() {
+        let (mut engine, incoming, events, requests, _directory) =
+            written_answer_harness("[Their name], that depends.\n[from: none]");
+        engine.answer(AnswerKind::Quick(QuickAction::WhatToSay));
+        drain(&mut engine, &incoming);
+        assert_eq!(
+            instant_text(&events),
+            "[Their name], that depends.\n[from: none]"
+        );
+        // The researched answer still follows a draft of its own.
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| !request.user.contains(INSTANT_GUIDANCE))
         );
     }
 

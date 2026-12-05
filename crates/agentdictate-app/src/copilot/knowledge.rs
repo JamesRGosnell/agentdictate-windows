@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use agentdictate_core::{KnowledgeSummary, parse_meeting_notes};
+use agentdictate_core::{KnowledgeSummary, WrittenAnswer, parse_meeting_notes, written_answers};
 
 /// Formats read as plain text.
 const TEXT_EXTENSIONS: [&str; 6] = ["md", "markdown", "txt", "text", "csv", "tsv"];
@@ -71,6 +71,8 @@ struct Chunk {
 pub(crate) struct Knowledge {
     chunks: Vec<Chunk>,
     primer: String,
+    /// Answers the user wrote ahead of time, in document order.
+    answers: Vec<WrittenAnswer>,
     document_frequency: HashMap<String, usize>,
     average_length: f32,
     summary: KnowledgeSummary,
@@ -123,6 +125,11 @@ impl Knowledge {
     /// come first so as many as possible are known whole; then what earlier
     /// meetings concluded, newest first.
     fn build(&mut self, mut documents: Vec<(String, String)>, mut meetings: Vec<(String, String)>) {
+        documents.sort_by(|left, right| left.0.cmp(&right.0));
+        self.answers = documents
+            .iter()
+            .flat_map(|(_, text)| written_answers(text))
+            .collect();
         documents.sort_by(|left, right| (left.1.len(), &left.0).cmp(&(right.1.len(), &right.0)));
         let mut primer = String::new();
         for (source, text) in &documents {
@@ -159,6 +166,11 @@ impl Knowledge {
     /// What every answer is given about the user from the start.
     pub(crate) fn primer(&self) -> &str {
         &self.primer
+    }
+
+    /// The answers the user wrote ahead of time.
+    pub(crate) fn written_answers(&self) -> &[WrittenAnswer] {
+        &self.answers
     }
 
     pub(crate) fn summary(&self) -> KnowledgeSummary {

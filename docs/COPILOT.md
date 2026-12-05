@@ -290,6 +290,14 @@ copilot quotes your real prices, offer, and results instead of guessing.
   question does not wait for them to read it. Changes are picked up within
   seconds, even mid-call. PDFs and slides cannot be read yet; the sheet lists any it skipped
   so you can save them as Word or text.
+- **Your own answers.** In a Markdown file in the knowledge folder, a `## `
+  heading that quotes what someone might say, such as `## "We could build
+  this ourselves"`, with your answer under it, becomes a written answer. When
+  one fits the moment, the line to say is your text word for word, at once,
+  and nothing rewrites or adds to it. Headings can name a moment in the
+  conversation too, such as `## After I asked if somebody is on it: "Not yet"`.
+  A line wholly in parentheses is a note for the copilot and is never shown.
+  When none fits, the copilot writes the line itself.
 - **Past meetings.** With **Remember past meetings** on, answers also know what
   your earlier meetings concluded, newest first, and search their transcripts
   for details, such as what a client asked last time.
