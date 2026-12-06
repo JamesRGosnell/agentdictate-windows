@@ -23,8 +23,8 @@ use agentdictate_core::{
     Grounding, HeardSpan, INSTANT_GUIDANCE, JUDGE_TRANSCRIPT_CHARS, ListenState, MeetingNotes,
     ModelChoice, NotesExtras, QuickAction, RewriteEngine, RewriteStyle, Scorecard, Speaker,
     SpeakerLabels, TranscriptLine, TurnContext, WrittenChoice, answer_system_prompt,
-    answer_user_prompt, asked_again, call_view_system_prompt, call_view_user_prompt,
-    combined_answer, detected_question_instruction, insights_system_prompt,
+    answer_user_prompt, asked_again, call_state_context, call_view_system_prompt,
+    call_view_user_prompt, combined_answer, detected_question_instruction, insights_system_prompt,
     insights_user_prompt_with, is_echo_of, judge_transcript, kept_talking, language_name,
     meeting_checklist, meeting_notes_with, mentions_name, notes_prompt, only_listening,
     parse_call_view, parse_insights, parse_meeting_notes, parse_self_check, parse_translation,
@@ -121,6 +121,16 @@ const SHOT_SLACK_MS: u64 = 300;
 /// Primers shorter than this are cheap to read cold; longer ones are sent
 /// once at the start so the first answer reuses them.
 const PRIME_MIN_CHARS: usize = 4_000;
+/// How long a silent ghost pre-draft stays fresh for an instant `Ctrl+Enter`
+/// reveal while `auto_answer` is off.
+const GHOST_TTL: Duration = Duration::from_secs(20);
+/// Substantive non-question lines of at least this many words (such as
+/// objections) also trigger a ghost pre-draft on billed API providers.
+const GHOST_MIN_WORDS: usize = 6;
+/// Keep Anthropic's 5-minute ephemeral prompt cache warm during active calls.
+const ANTHROPIC_CACHE_KEEPALIVE: Duration = Duration::from_secs(260);
+/// Only send cache keep-warm pings while someone spoke this recently.
+const CACHE_KEEPALIVE_ACTIVE_CALL: Duration = Duration::from_secs(5 * 60);
 /// The Claude model that rewrites through the claude CLI.
 const CLAUDE_REWRITE_MODEL: &str = "sonnet";
 /// Claude Sonnet on the Anthropic API, used for rewrites when its key is
@@ -420,6 +430,25 @@ fn wait_for_instant(done: &Receiver<()>, cancel: &AtomicBool) -> bool {
     }
 }
 
+/// Wait for a ghost pre-draft to be revealed by `Ctrl+Enter`, stopping
+/// promptly on cancel, discard, or expiry without ever running research.
+fn wait_for_reveal(reveal: &Receiver<bool>, cancel: &AtomicBool, deadline: Instant) -> bool {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        match reveal.recv_timeout(left.min(CANCEL_CHECK_INTERVAL)) {
+            Ok(true) => return !cancel.load(Ordering::Relaxed),
+            Ok(false) | Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 /// Fewer new samples than this (100 ms) are not committed on their own:
 /// the service needs at least that much audio to transcribe.
 const MIN_COMMIT_SAMPLES: usize = 1_600;
@@ -562,6 +591,40 @@ struct ActiveAnswer {
     gate: Arc<RevealGate>,
 }
 
+/// A hidden instant draft pre-computed while `auto_answer` is off so pressing
+/// `Ctrl+Enter` reveals a smart answer at 0 ms without waiting.
+struct GhostDraft {
+    id: u64,
+    question: String,
+    started: Instant,
+    cancel: Arc<AtomicBool>,
+    gate: Arc<RevealGate>,
+    /// Signals the worker to run researched follow-up once revealed.
+    reveal_tx: Option<Sender<bool>>,
+    /// Saved if the instant draft finished before the user revealed it.
+    finished: Option<(String, String)>,
+    /// Set when promoted to `active_answer` so dropping does not cancel it.
+    promoted: bool,
+}
+
+impl Drop for GhostDraft {
+    fn drop(&mut self) {
+        if !self.promoted {
+            self.cancel.store(true, Ordering::Relaxed);
+            if let Some(tx) = self.reveal_tx.take() {
+                let _ = tx.send(false);
+            }
+        }
+    }
+}
+
+struct LaunchedAnswer {
+    id: u64,
+    gate: Arc<RevealGate>,
+    cancel: Arc<AtomicBool>,
+    reveal_tx: Option<Sender<bool>>,
+}
+
 /// Engine state, owned by the engine thread.
 pub(crate) struct Engine {
     services: Services,
@@ -612,6 +675,10 @@ pub(crate) struct Engine {
     knowledge_checked_at: Instant,
     /// Hash of the system prompt last primed onto the answer lanes.
     primed_system_hash: Option<u64>,
+    /// Last time the primed system prompt cache was touched on Anthropic.
+    last_cache_touch: Option<Instant>,
+    /// Pre-drafted spoken answer held hidden until `Ctrl+Enter`.
+    ghost: Option<GhostDraft>,
     notes_path: Option<PathBuf>,
     /// The follow-up email written with the notes.
     follow_up_email: Option<EmailDraft>,
@@ -721,6 +788,8 @@ impl Engine {
             knowledge_loading: false,
             knowledge_checked_at: Instant::now(),
             primed_system_hash: None,
+            last_cache_touch: None,
+            ghost: None,
             notes_path: None,
             follow_up_email: None,
             sending: None,
@@ -983,6 +1052,9 @@ impl Engine {
             return;
         }
         self.primed_system_hash = Some(hash);
+        if self.settings.provider == CopilotProvider::AnthropicApi {
+            self.last_cache_touch = Some(Instant::now());
+        }
         // Each lane is primed as its answers are asked for, so the same
         // prefix is found again.
         let lanes = [
@@ -1240,7 +1312,7 @@ impl Engine {
                     }));
                 }
             }
-            CopilotAction::Assist => self.answer(AnswerKind::Quick(QuickAction::WhatToSay)),
+            CopilotAction::Assist => self.assist(),
             CopilotAction::Quick(action) => self.answer(AnswerKind::Quick(action)),
             CopilotAction::Ask(question) => {
                 if let Some(note) = typed_note(&question) {
@@ -1348,7 +1420,11 @@ impl Engine {
             || previous.answer_models != self.settings.answer_models
             || previous.fast_models != self.settings.fast_models
         {
+            self.drop_ghost();
             self.prime_answer_lanes();
+        }
+        if previous.auto_answer != self.settings.auto_answer {
+            self.drop_ghost();
         }
         if previous.capture_microphone != self.settings.capture_microphone
             || previous.capture_system_audio != self.settings.capture_system_audio
@@ -1882,6 +1958,7 @@ impl Engine {
                 if late_ms > LATE_LINE.as_millis() as u64 {
                     tracing::info!(late_ms, "a line arrived too late to answer");
                 } else {
+                    self.consider_ghost_turn(&text);
                     self.consider_turn(text, end_ms, voice);
                 }
             }
@@ -1961,7 +2038,14 @@ impl Engine {
         self.insert_line(&line);
         match line.speaker {
             Speaker::Them => self.translate(&line),
-            Speaker::Me => self.check_my_statement(&line.text),
+            Speaker::Me => {
+                // Once the user speaks a substantive reply on their own, any
+                // pre-drafted ghost line for the prior turn is stale.
+                if line.text.split_whitespace().count() >= 4 {
+                    self.drop_ghost();
+                }
+                self.check_my_statement(&line.text);
+            }
         }
         (self.ui)(CopilotEvent::Transcript(line));
     }
@@ -2416,6 +2500,14 @@ impl Engine {
             draft.finished = Some((title, text));
             return;
         }
+        if let Some(ghost) = self
+            .ghost
+            .as_mut()
+            .filter(|ghost| ghost.id == id && ghost.gate.is_hidden())
+        {
+            ghost.finished = Some((title, text));
+            return;
+        }
         self.keep_answer(id, title, text);
     }
 
@@ -2476,7 +2568,11 @@ impl Engine {
     /// and the usual pause confirms it.
     fn consider_partial_turn(&mut self, text: &str) {
         let text = text.trim();
-        if !text.ends_with('?') || !turn_likely_question(text) || !self.may_consider_turn(text) {
+        if !text.ends_with('?') || !turn_likely_question(text) {
+            return;
+        }
+        self.consider_ghost_turn(text);
+        if !self.may_consider_turn(text) {
             return;
         }
         if self
@@ -2494,6 +2590,7 @@ impl Engine {
     /// complete, without waiting for the engine's own pause to end it.
     fn consider_ended_turn(&mut self, text: &str) {
         let text = text.trim();
+        self.consider_ghost_turn(text);
         if !self.may_consider_turn(text) {
             return;
         }
@@ -2869,7 +2966,108 @@ impl Engine {
         });
     }
 
+    /// Silently pre-drafts the spoken line while `auto_answer` is off on billed
+    /// API providers so `Ctrl+Enter` reveals a full-intelligence answer at 0 ms.
+    /// Never runs web search or research unless the user actually asks.
+    fn consider_ghost_turn(&mut self, text: &str) {
+        let text = text.trim();
+        if self.settings.auto_answer
+            || self.ending
+            || !self.settings.instant_answers
+            || !matches!(
+                self.settings.provider,
+                CopilotProvider::AnthropicApi | CopilotProvider::OpenaiApi
+            )
+            || !self.insights.situation.user_takes_part()
+            || !turn_candidate(text)
+            || only_listening(&self.transcript, self.elapsed_ms())
+        {
+            return;
+        }
+        let substantive =
+            turn_likely_question(text) || text.split_whitespace().count() >= GHOST_MIN_WORDS;
+        if !substantive {
+            return;
+        }
+        if self.ghost.as_ref().is_some_and(|ghost| {
+            ghost.started.elapsed() <= GHOST_TTL && same_question(&ghost.question, text)
+        }) {
+            return;
+        }
+        self.drop_ghost();
+        if let Some(launched) =
+            self.launch_answer(AnswerKind::Quick(QuickAction::WhatToSay), true, true)
+        {
+            tracing::info!(
+                answer_id = launched.id,
+                "pre-drafting ghost answer in background"
+            );
+            self.ghost = Some(GhostDraft {
+                id: launched.id,
+                question: text.to_owned(),
+                started: Instant::now(),
+                cancel: launched.cancel,
+                gate: launched.gate,
+                reveal_tx: launched.reveal_tx,
+                finished: None,
+                promoted: false,
+            });
+        }
+    }
+
+    fn discard_ghost(&mut self, mut ghost: GhostDraft) {
+        ghost.cancel.store(true, Ordering::Relaxed);
+        if let Some(tx) = ghost.reveal_tx.take() {
+            let _ = tx.send(false);
+        }
+        if ghost.gate.discard() {
+            self.discarded.insert(ghost.id);
+        }
+    }
+
+    fn drop_ghost(&mut self) {
+        if let Some(ghost) = self.ghost.take() {
+            self.discard_ghost(ghost);
+        }
+    }
+
+    /// Reveals a fresh ghost pre-draft at 0 ms when `Ctrl+Enter` is pressed,
+    /// or starts a fresh spoken answer when none is ready.
+    fn assist(&mut self) {
+        if let Some(mut ghost) = self.ghost.take() {
+            if ghost.started.elapsed() <= GHOST_TTL {
+                self.supersede_answer();
+                if ghost.gate.reveal() {
+                    let head_start_ms = ghost.started.elapsed().as_millis() as u64;
+                    tracing::info!(
+                        answer_id = ghost.id,
+                        head_start_ms,
+                        "revealing ghost pre-draft on Assist"
+                    );
+                    if let Some(tx) = ghost.reveal_tx.take() {
+                        let _ = tx.send(true);
+                    }
+                    if let Some((title, text)) = ghost.finished.take() {
+                        ghost.promoted = true;
+                        self.keep_answer(ghost.id, title, text);
+                    } else {
+                        ghost.promoted = true;
+                        self.active_answer = Some(ActiveAnswer {
+                            id: ghost.id,
+                            cancel: Arc::clone(&ghost.cancel),
+                            gate: Arc::clone(&ghost.gate),
+                        });
+                    }
+                    return;
+                }
+            }
+            self.discard_ghost(ghost);
+        }
+        self.answer(AnswerKind::Quick(QuickAction::WhatToSay));
+    }
+
     fn cancel_answer(&mut self) {
+        self.drop_ghost();
         if let Some(active) = self.active_answer.take() {
             self.stop(active);
         }
@@ -2906,15 +3104,29 @@ impl Engine {
     }
 
     fn answer(&mut self, kind: AnswerKind) {
+        self.drop_ghost();
         self.answer_with(kind, false);
     }
 
     /// Starts an answer, shown at once or held hidden for [`RevealGate::reveal`].
     fn answer_with(&mut self, kind: AnswerKind, hidden: bool) -> Option<(u64, Arc<RevealGate>)> {
+        self.launch_answer(kind, hidden, false)
+            .map(|launched| (launched.id, launched.gate))
+    }
+
+    /// Launches a normal, auto-answer, or silent ghost answer worker.
+    fn launch_answer(
+        &mut self,
+        kind: AnswerKind,
+        hidden: bool,
+        ghost: bool,
+    ) -> Option<LaunchedAnswer> {
         if self.ending {
             return None;
         }
-        self.supersede_answer();
+        if !ghost {
+            self.supersede_answer();
+        }
         let id = self.next_answer;
         self.next_answer += 1;
         let (title, instruction, automatic, wants_screen) = match &kind {
@@ -2956,11 +3168,19 @@ impl Engine {
         } else {
             RevealGate::shown(ui)
         });
-        self.active_answer = Some(ActiveAnswer {
-            id,
-            cancel: Arc::clone(&cancel),
-            gate: Arc::clone(&gate),
-        });
+        let (reveal_tx, reveal_rx) = if ghost {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        if !ghost {
+            self.active_answer = Some(ActiveAnswer {
+                id,
+                cancel: Arc::clone(&cancel),
+                gate: Arc::clone(&gate),
+            });
+        }
         gate.send(CopilotEvent::AnswerStarted {
             id,
             title: title.clone(),
@@ -2992,6 +3212,16 @@ impl Engine {
             }
         }
         let knowledge = self.knowledge_for(&kind);
+        let call_state = if matches!(
+            kind,
+            AnswerKind::Quick(QuickAction::WhatToSay | QuickAction::FollowUps)
+                | AnswerKind::Detected { .. }
+                | AnswerKind::Typed(_)
+        ) {
+            call_state_context(&self.insights.cue, &self.checklist)
+        } else {
+            String::new()
+        };
         let brain_query = match &kind {
             AnswerKind::Typed(question) | AnswerKind::Detected { question, .. } => question.clone(),
             AnswerKind::Quick(_) => self
@@ -3027,19 +3257,27 @@ impl Engine {
         }
         let fast_model = settings.fast_model();
         // The instant draft also helps when it uses the answer model: without
-        // web search it starts in about a second.
-        let instant =
-            !catch_up && settings.instant_answers && (fast_model != model || settings.web_search);
-        let instant_racers = self.judges();
+        // web search it starts in about a second, and it selects verbatim
+        // written answers.
+        let instant = !catch_up
+            && settings.instant_answers
+            && (fast_model != model || settings.web_search || !written.is_empty());
+        // Ghost pre-drafts already have a head start, so one stream suffices.
+        let instant_racers = if ghost { 1 } else { self.judges() };
+        if self.settings.provider == CopilotProvider::AnthropicApi {
+            self.last_cache_touch = Some(Instant::now());
+        }
         let providers = Arc::clone(&self.services.providers);
         let platform = Arc::clone(&self.services.platform);
         let thread_gate = Arc::clone(&gate);
+        let thread_cancel = Arc::clone(&cancel);
         let messages = self.messages.clone();
         let session_key = self.session_key.clone();
         let spawned = std::thread::Builder::new()
-            .name("copilot-answer".into())
+            .name(if ghost { "copilot-ghost" } else { "copilot-answer" }.into())
             .spawn(move || {
                 let gate = thread_gate;
+                let cancel = thread_cancel;
                 if cancel.load(Ordering::Relaxed) {
                     let _ = messages.send(EngineMsg::AnswerFinished {
                         id,
@@ -3049,9 +3287,11 @@ impl Engine {
                     return;
                 }
                 let started = Instant::now();
-                // Capture the screen and query any selected brain in parallel
-                // so neither blocks the other before the instant draft begins.
-                let (image, brain_result) = if use_screen
+                // Ghost pre-drafts defer screen capture until the user actually
+                // reveals the line; live asks capture screen and query any
+                // selected brain in parallel so neither blocks the other.
+                let capture_now = use_screen && !ghost;
+                let (mut image, brain_result) = if capture_now
                     && settings.brain_source != BrainSource::None
                 {
                     std::thread::scope(|threads| {
@@ -3072,7 +3312,7 @@ impl Engine {
                         )
                     })
                 } else {
-                    let image = if use_screen {
+                    let image = if capture_now {
                         match platform.capture_screen() {
                             Ok(jpeg) => Some(Arc::new(jpeg)),
                             Err(error) => {
@@ -3104,8 +3344,13 @@ impl Engine {
                     return;
                 }
                 let system = answer_system_prompt(&settings, known.primer());
+                let user_instruction = if call_state.is_empty() {
+                    instruction
+                } else {
+                    format!("{call_state}\n\n{instruction}")
+                };
                 let user =
-                    answer_user_prompt(&transcript, &instruction, image.is_some(), &knowledge);
+                    answer_user_prompt(&transcript, &user_instruction, image.is_some(), &knowledge);
                 let instant_text = Arc::new(Mutex::new(String::new()));
                 // Set when the draft picked one of the user's written answers.
                 let chosen = Arc::new(AtomicBool::new(false));
@@ -3290,6 +3535,29 @@ impl Engine {
                     });
                     return;
                 }
+                // A ghost pre-draft never runs research or web search until
+                // the user actually presses Ctrl+Enter to reveal it.
+                if let Some(reveal_rx) = reveal_rx {
+                    if !wait_for_reveal(&reveal_rx, &cancel, started + GHOST_TTL) {
+                        let _ = messages.send(EngineMsg::AnswerFinished {
+                            id,
+                            title,
+                            text: String::new(),
+                        });
+                        return;
+                    }
+                    if use_screen && image.is_none() {
+                        match platform.capture_screen() {
+                            Ok(jpeg) => image = Some(Arc::new(jpeg)),
+                            Err(error) => tracing::warn!(%error, "screen capture failed"),
+                        }
+                    }
+                }
+                let user = if ghost && image.is_some() {
+                    answer_user_prompt(&transcript, &user_instruction, true, &knowledge)
+                } else {
+                    user
+                };
                 let has_draft = !draft.trim().is_empty();
                 let request = AnswerRequest {
                     system,
@@ -3385,7 +3653,12 @@ impl Engine {
             tracing::error!(%error, "could not start copilot answer");
             return None;
         }
-        Some((id, gate))
+        Some(LaunchedAnswer {
+            id,
+            gate,
+            cancel,
+            reveal_tx,
+        })
     }
 
     /// Rewrites an answer's line to say with the quickest model, streaming
@@ -3570,9 +3843,60 @@ impl Engine {
             .excerpts_with_documents(&focus, &recent(6), true)
     }
 
+    /// Keeps Anthropic's 5-minute ephemeral prompt cache hot during active calls
+    /// so questions after quiet stretches hit cached TTFT.
+    fn maybe_keep_cache_warm(&mut self) {
+        if self.ending
+            || self.settings.provider != CopilotProvider::AnthropicApi
+            || self.primed_system_hash.is_none()
+            || self.last_heard.elapsed() >= CACHE_KEEPALIVE_ACTIVE_CALL
+        {
+            return;
+        }
+        let Some(touched) = self.last_cache_touch else {
+            return;
+        };
+        if touched.elapsed() < ANTHROPIC_CACHE_KEEPALIVE {
+            return;
+        }
+        self.last_cache_touch = Some(Instant::now());
+        let mut settings = self.settings.clone();
+        let fast_model = settings.fast_model();
+        settings.set_answer_model(fast_model.clone());
+        let request = AnswerRequest {
+            system: answer_system_prompt(&self.settings, self.knowledge.primer()),
+            user: "Reply with OK.".to_owned(),
+            image_jpeg: None,
+            model: fast_model,
+            effort: CopilotEffort::None,
+            web_search: false,
+            max_output_tokens: 1,
+            cache_key: format!("{}-instant", self.session_key),
+        };
+        let providers = Arc::clone(&self.services.providers);
+        let _ = std::thread::Builder::new()
+            .name("copilot-cache-keepalive".into())
+            .spawn(move || {
+                let cancel = AtomicBool::new(false);
+                if let Err(error) = providers(&settings)
+                    .and_then(|provider| complete(provider.as_ref(), &request, &cancel))
+                {
+                    tracing::debug!(%error, "copilot prompt cache keep-warm failed");
+                }
+            });
+    }
+
     /// Runs periodic work; returns true when the session should end.
     fn tick(&mut self) -> bool {
         self.check_knowledge();
+        if self
+            .ghost
+            .as_ref()
+            .is_some_and(|ghost| ghost.started.elapsed() > GHOST_TTL)
+        {
+            self.drop_ghost();
+        }
+        self.maybe_keep_cache_warm();
         if !self.pending_mine.is_empty() {
             self.resolve_pending_mine(false);
         }
@@ -3930,6 +4254,7 @@ impl Engine {
         if before.user_takes_part() && !after.user_takes_part() {
             tracing::info!(situation = ?after, "automatic answers paused");
             self.drop_turn();
+            self.drop_ghost();
         } else if !before.user_takes_part() && after.user_takes_part() {
             tracing::info!(situation = ?after, "automatic answers resumed");
         }
@@ -7561,6 +7886,149 @@ mod tests {
                 .iter()
                 .all(|request| request.system.contains("Version two."))
         );
+    }
+
+    #[test]
+    fn ghost_pre_draft_reveals_instantly_on_assist_and_runs_research_only_when_revealed() {
+        let (mut engine, incoming, events, requests, _directory) = harness(CopilotSettings {
+            provider: CopilotProvider::AnthropicApi,
+            auto_answer: false,
+            live_insights: false,
+            ..CopilotSettings::default()
+        });
+        engine.handle_transcribed(
+            Speaker::Them,
+            0,
+            2_000,
+            Ok("We could probably build this ourselves in three months.".into()),
+        );
+        // Ghost draft runs only the instant lane in the background; nothing
+        // appears on the bar and no researched call starts yet.
+        wait_for_requests(&requests, 1);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, CopilotEvent::AnswerStarted { .. }))
+        );
+        assert!(engine.ghost.is_some());
+
+        // Pressing Ctrl+Enter (Assist) reveals the buffered draft at 0 ms and
+        // unlocks the researched lane behind it.
+        engine.handle_action(CopilotAction::Assist);
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, CopilotEvent::AnswerStarted { spoken: true, .. }))
+        );
+        drain(&mut engine, &incoming);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].user.contains(INSTANT_GUIDANCE));
+        assert!(!requests[1].user.contains(INSTANT_GUIDANCE));
+    }
+
+    #[test]
+    fn unrevealed_ghost_pre_draft_never_shows_runs_no_research_and_stays_out_of_notes() {
+        let (mut engine, incoming, events, requests, _directory) = harness(CopilotSettings {
+            provider: CopilotProvider::AnthropicApi,
+            auto_answer: false,
+            live_insights: false,
+            ..CopilotSettings::default()
+        });
+        engine.handle_transcribed(
+            Speaker::Them,
+            0,
+            2_000,
+            Ok("What does your pricing structure look like?".into()),
+        );
+        wait_for_requests(&requests, 1);
+        // The user answers on their own without pressing Ctrl+Enter.
+        engine.handle_transcribed(
+            Speaker::Me,
+            3_000,
+            5_000,
+            Ok("It's three hundred a month per team.".into()),
+        );
+        drain(&mut engine, &incoming);
+        assert!(engine.ghost.is_none());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, CopilotEvent::AnswerStarted { .. }))
+        );
+        assert!(engine.answers.is_empty());
+    }
+
+    #[test]
+    fn call_state_cue_and_open_checklist_reach_answers_without_changing_system_prompt() {
+        let (mut engine, incoming, _events, requests, _directory) = harness(CopilotSettings {
+            mode: agentdictate_core::CopilotMode::Sales,
+            auto_answer: false,
+            live_insights: false,
+            ..CopilotSettings::default()
+        });
+        engine.rebuild_checklist();
+        engine.apply_insights(Ok(Some(CopilotInsights {
+            topic: "Pilot timing".into(),
+            cue: "Dealer exec - buying signal on pilot".into(),
+            covered: vec![1],
+            ..CopilotInsights::default()
+        })));
+        engine.handle_action(CopilotAction::Assist);
+        drain(&mut engine, &incoming);
+        let requests = requests.lock().unwrap();
+        assert!(!requests.is_empty());
+        assert!(requests.iter().all(|request| {
+            request
+                .user
+                .contains("Dealer exec - buying signal on pilot")
+                && request.user.contains("Still uncovered: Their problem")
+                && !request
+                    .system
+                    .contains("Dealer exec - buying signal on pilot")
+        }));
+    }
+
+    #[test]
+    fn anthropic_prompt_cache_keepalive_fires_only_when_active_and_due() {
+        let (mut engine, _incoming, _events, requests, directory) = harness(CopilotSettings {
+            provider: CopilotProvider::AnthropicApi,
+            auto_answer: false,
+            live_insights: false,
+            ..CopilotSettings::default()
+        });
+        let documents = directory.path().join("knowledge");
+        std::fs::create_dir_all(&documents).unwrap();
+        let playbook = format!("# Playbook\n\nFacts. {}", "Details. ".repeat(600));
+        std::fs::write(documents.join("sales.md"), &playbook).unwrap();
+        engine.handle(EngineMsg::KnowledgeLoaded {
+            knowledge: Arc::new(Knowledge::load(&documents, None)),
+            fingerprint: 1,
+        });
+        wait_for_requests(&requests, 2);
+        // Before the keep-warm interval elapses, tick sends nothing.
+        engine.maybe_keep_cache_warm();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        // Once 4m20s have passed during an active call, one keep-warm ping fires.
+        engine.last_cache_touch =
+            Some(Instant::now() - ANTHROPIC_CACHE_KEEPALIVE - Duration::from_secs(1));
+        engine.maybe_keep_cache_warm();
+        wait_for_requests(&requests, 3);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].max_output_tokens, 1);
+        assert!(requests[2].system.contains("Facts."));
     }
 
     #[test]

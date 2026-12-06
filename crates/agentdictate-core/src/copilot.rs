@@ -77,11 +77,14 @@ impl CopilotProvider {
 
     /// Default model for instant drafts: the most knowledgeable model that
     /// still answers in about a second. Measured on ChatGPT, GPT-6 Sol starts
-    /// as fast as GPT-6 Luna (about 1.2 s without web search) and knows more.
+    /// as fast as GPT-6 Luna (about 1.2 s without web search) and knows more;
+    /// on Claude API, Sonnet 5.5 skips upfront thinking and sounds far sharper
+    /// and more natural than Haiku.
     #[must_use]
     pub const fn default_instant_model(self) -> &'static str {
         match self {
             Self::ChatgptSubscription | Self::OpenaiApi => "gpt-6-sol",
+            Self::AnthropicApi => "claude-sonnet-5-5",
             _ => self.default_fast_model(),
         }
     }
@@ -374,7 +377,7 @@ offer a clear trade-off rather than a raw discount, or ask one calibrated \"how\
         match self {
             Self::General => "",
             Self::Sales => {
-                "**Deal notes**: one bullet per CLOSER stage (why they came to the call, their problem and cost of inaction in their words, what they have tried and why it fell short, the outcome/ROI they want, each concern raised and what resolved or remains open, and the decision or agreed next step with owner and date), then one each for economic buyer/champion, compliance/approval process, budget, timeline, and competitors or in-house alternatives mentioned, writing \"Not discussed\" where the transcript says nothing"
+                "**Deal notes**: one bullet per CLOSER stage (why they came to the call, their problem and cost of inaction in their words, what they have tried and why it fell short, the outcome/ROI they want, each concern raised and what resolved or remains open, and the decision or agreed next step with owner and date), then one each for economic buyer/champion, compliance/approval process, budget, timeline, and competitors or in-house alternatives mentioned, writing \"Not discussed\" where the transcript says nothing. Then add **Playbook candidates**: for any tough question or objection they raised that was not already cleanly answered, draft one ready-to-paste Markdown block with a quoted heading `## \"<what they asked>\"` and a crisp, natural 1-to-3 sentence spoken answer in your voice (using only facts stated in the call, never inventing claims), plus any standout off-script line you landed that visibly resonated; write \"None\" if nothing new came up"
             }
             Self::Interview => {
                 "**Interview review**: each question they asked with one line on how you answered, then up to three things to do better next time"
@@ -1112,6 +1115,10 @@ pub struct CopilotInsights {
     /// Checklist items the conversation has covered, by 1-based number.
     #[serde(deserialize_with = "lenient_numbers")]
     pub covered: Vec<usize>,
+    /// Quiet live coaching cue (buyer persona, buying signal, or FOMU/indecision)
+    /// fed into answers without cluttering the bar.
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub cue: String,
 }
 
 /// What the copilot is listening to, judged from the transcript.
@@ -1165,6 +1172,16 @@ fn lenient_situation<'de, D: serde::Deserializer<'de>>(
         "media" => Situation::Media,
         _ => Situation::Unclear,
     })
+}
+
+/// Reads a single optional model-written string, treating null or non-strings as empty.
+fn lenient_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default())
 }
 
 /// Reads a model-written list of text, skipping anything else.
@@ -1631,6 +1648,35 @@ my profile.\n\n"
     format!("{knowledge}<transcript>\n{transcript}\n</transcript>\n\n{screen}{instruction}")
 }
 
+/// Compact per-turn call state (buyer persona, buying signal / FOMU cue, and
+/// next uncovered checklist items) placed inside the volatile user turn so the
+/// cached system prompt stays stable across the entire call.
+#[must_use]
+pub fn call_state_context(cue: &str, checklist: &[ChecklistItem]) -> String {
+    let cue = cue.trim();
+    let open: Vec<&str> = checklist
+        .iter()
+        .filter(|item| !item.done)
+        .map(|item| item.label.trim())
+        .filter(|label| !label.is_empty())
+        .take(2)
+        .collect();
+    if cue.is_empty() && open.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    if !cue.is_empty() {
+        parts.push(format!("Signal: {cue}"));
+    }
+    if !open.is_empty() {
+        parts.push(format!("Still uncovered: {}", open.join("; ")));
+    }
+    format!(
+        "<call_state>\n{}\n</call_state>\nUse this quietly to calibrate your tone and next question when natural; never mention these labels.",
+        parts.join("\n")
+    )
+}
+
 /// Added to the instant draft's request: the fast model has no web access and
 /// must not guess facts the researched answer will verify.
 pub const INSTANT_GUIDANCE: &str = "Write ONLY the exact line I can say out loud right now: 1 to 3 crisp, natural spoken sentences, ideally 15 to 45 words (at most 50 words), with no bullets, headings, quotes, or filler openers. Use contractions and short spoken clauses so it flows effortlessly when I read it aloud a phrase at a time. Land the core answer or disarming response in the first sentence, then add the sharpest concrete point or one easy question. State facts plainly and never name or mention my documents, notes, playbook, or handbook anywhere, even though you rely on them. Never invent facts about me, my company, live customers, results, or experiences—put [brackets] only where I must supply my own detail. You have no web access: answer from what you reliably know and from my knowledge excerpts. For anything that changes or that you are unsure of, such as current prices, recent events, latest versions, or exact figures, never guess: give a relaxed, natural line that buys a moment while the details are confirmed. End with one last line on its own that is exactly [from: mine] when the facts in your line come from my knowledge, my profile, or the conversation, [from: general] when they come from general knowledge, or [from: none] when your line states no facts.";
@@ -1920,7 +1966,7 @@ Respond with ONLY one JSON object and no other text, using exactly these keys:\n
  \"summary\": array of at most 3 very short bullets about the latest discussion,\n\
  \"question\": string or null - the most recent genuine question Them asked Me and paused for Me to answer, which Me has not answered yet, rewritten to be self-contained; \
 null for advice, opinions, instructions, statements, rhetorical questions, questions Them answered themselves, small talk, or when unsure,\n\
- \"suggestions\": array of at most 3 short clickable prompts (under 6 words) the user may want next, like \"Define <term>\" or \"Suggest a reply\",\n\
+ \"suggestions\": array of at most 3 short clickable prompts (under 6 words) the user may want next, like \"Define <term>\" or \"Suggest a reply\" (when a checklist has uncovered items, include one sharp prompt that advances the next uncovered item),\n\
  \"situation\": \"conversation\" if Me takes part in a live conversation, \"presentation\" if someone presents or lectures to an audience that includes Me, \
 \"media\" if Me is watching or listening to a recording such as a video or podcast (Them talk to each other or to a camera while Me stays silent), \
 or \"unclear\",\n\
@@ -1929,7 +1975,8 @@ they introduce themselves (\"Hi, I'm Sam\"), they answer right after being addre
 Use {} when unsure, and never guess a name from a role or company. Labels with a name in parentheses are already named; include one only to correct a name the transcript clearly contradicts,\n\
  \"promises\": array of things Me explicitly committed to do after this conversation, each a short line starting with a verb and keeping any deadline (\"Send the pricing sheet by Friday\"); \
 only Me's own firm commitments, never Them's tasks, offers Me only floated, or things already done; [] when there are none,\n\
- \"covered\": array of the numbers of the checklist items, when a checklist follows the transcript, that the conversation has clearly covered so far; [] when there is no checklist or nothing is covered.}"
+ \"covered\": array of the numbers of the checklist items, when a checklist follows the transcript, that the conversation has clearly covered so far; [] when there is no checklist or nothing is covered,\n\
+ \"cue\": string of at most 18 words, or \"\" - quietly note the other side's persona (e.g. \"Advisor team\", \"Dealer exec\", \"Compliance/IT\") plus any active buying signal (\"ready for pilot - lock a date\") or indecision/FOMU cue (\"hesitating - recommend one low-risk step\"); \"\" when unclear or not a sales/negotiation call.}"
 }
 
 /// User turn for rolling insights.
@@ -1981,6 +2028,7 @@ pub fn parse_insights(response: &str) -> Option<CopilotInsights> {
         .question
         .map(|question| question.trim().to_owned())
         .filter(|question| !question.is_empty() && !question.eq_ignore_ascii_case("null"));
+    insights.cue = insights.cue.trim().to_owned();
     insights.speakers = insights
         .speakers
         .into_iter()
@@ -2576,6 +2624,14 @@ or \"None\".",
         prompt.push_str(extra);
         prompt.push('.');
     }
+    if mode == CopilotMode::Sales {
+        prompt.push_str(
+            " For the **Follow-up email**, write like a sharp, warm peer-level founder—zero corporate fluff \
+(\"I hope this finds you well\", \"Per our conversation\"): mirror their exact words for the problem, \
+include any concrete ROI numbers or internal stakeholders named, and close with a crisp, low-risk next step \
+or 2-to-3 step pilot path with clear owners and dates (preserving any conditions or uncertainty).",
+        );
+    }
     prompt.push_str(
         " The follow-up email, when there is one, always comes last. Notes the user typed during the meeting, \
 when given, are things the user wanted kept: work them into the notes.",
@@ -2831,8 +2887,10 @@ pub fn follow_up_system_prompt(user_name: &str) -> String {
     format!(
         "You write the follow-up email the user sends after a meeting, from its notes and transcript, in which \"You\" is \
 the user and \"Them\" is everyone else. Reply with the email alone: a line \"Subject: ...\", a blank line, then a short, \
-ready-to-send email in the user's voice that greets them by name when known, thanks them, recaps what was agreed, and lists \
-next steps. {sign_off} The transcript comes from speech recognition, so names in it may be misheard. Preserve conditional \
+ready-to-send email in a sharp, warm, peer-to-peer founder voice—zero corporate clichés (\"I hope this email finds you well\", \
+\"Per our conversation\", \"Please don't hesitate\"). Greet them by name when known, mirror their own words for what mattered most, \
+recap any concrete numbers, stakeholders, or agreements, and end with a crisp, low-risk next step with owners and dates when discussed. \
+{sign_off} The transcript comes from speech recognition, so names in it may be misheard. Preserve conditional \
 offers and distinguish them from explicit commitments. Use only what the notes and transcript say; do not invent details."
     )
 }
@@ -3007,7 +3065,7 @@ mod tests {
         assert!(json.contains("\"anthropic_api\":\"claude-sonnet-5-5\""));
         let restored: CopilotSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.answer_model(), "claude-sonnet-5-5");
-        assert_eq!(restored.fast_model(), "claude-haiku-5-5");
+        assert_eq!(restored.fast_model(), "claude-sonnet-5-5");
     }
 
     #[test]
@@ -3819,6 +3877,7 @@ mod tests {
         let sales = notes_prompt(CopilotMode::Sales);
         assert!(sales.starts_with(notes_system_prompt()));
         assert!(sales.contains("**Deal notes**"));
+        assert!(sales.contains("**Playbook candidates**"));
         assert!(sales.contains("CLOSER"));
         assert!(sales.contains("**Open questions**"));
         assert!(!notes_prompt(CopilotMode::General).contains("**Deal notes**"));
@@ -3827,16 +3886,34 @@ mod tests {
     #[test]
     fn insights_read_promises_and_covered_items_leniently() {
         let insights = parse_insights(
-            r#"{"topic":"Pricing","promises":["Send the sheet", 4, ""],"covered":[2,"x",1]}"#,
+            r#"{"topic":"Pricing","promises":["Send the sheet", 4, ""],"covered":[2,"x",1],"cue":" Dealer exec - buying signal on pilot "}"#,
         )
         .unwrap();
         assert_eq!(insights.promises, ["Send the sheet"]);
         assert_eq!(insights.covered, [2, 1]);
+        assert_eq!(insights.cue, "Dealer exec - buying signal on pilot");
         let plain = parse_insights(r#"{"topic":"Pricing"}"#).unwrap();
-        assert!(plain.promises.is_empty() && plain.covered.is_empty());
+        assert!(plain.promises.is_empty() && plain.covered.is_empty() && plain.cue.is_empty());
         assert!(
             insights_user_prompt_with("Them: hi", &["Budget".to_owned()])
                 .ends_with("<checklist>\n1. Budget\n</checklist>")
         );
+        let state = call_state_context(
+            &insights.cue,
+            &[
+                ChecklistItem {
+                    label: "Why they're on the call".into(),
+                    done: true,
+                },
+                ChecklistItem {
+                    label: "Their problem".into(),
+                    done: false,
+                },
+            ],
+        );
+        assert!(state.contains("Dealer exec - buying signal on pilot"));
+        assert!(state.contains("Still uncovered: Their problem"));
+        assert!(!state.contains("Why they're on the call"));
+        assert!(call_state_context("", &[]).is_empty());
     }
 }
