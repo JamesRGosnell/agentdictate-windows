@@ -16,16 +16,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-const BUNDLED_MODEL_IDS: &[&str] = &[
-    "gpt-transcribe",
-    "gpt-4o-transcribe",
-    "gpt-4o-mini-transcribe",
-    "whisper-1",
-    "gpt-5.4-nano",
-    "gpt-5.4-mini",
-    "gpt-5.5",
-    "gpt-5.6-luna",
-];
+fn bundled_model_ids() -> Vec<String> {
+    agentdictate_core::bundled_model_ids().to_vec()
+}
 
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub(crate) enum ModelCatalogError {
@@ -267,10 +260,7 @@ struct CachedCatalogFailure {
 fn fallback_state(cache_file: &Path, api_key: &str) -> ModelCatalogState {
     let fingerprint = credential_fingerprint(api_key.trim());
     let builtin = |status| ModelCatalogState {
-        model_ids: BUNDLED_MODEL_IDS
-            .iter()
-            .map(|model| (*model).to_owned())
-            .collect(),
+        model_ids: bundled_model_ids(),
         origin: ModelCatalogOrigin::Bundled,
         status,
         credential_fingerprint: fingerprint.clone(),

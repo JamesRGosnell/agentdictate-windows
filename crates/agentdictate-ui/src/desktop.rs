@@ -42,6 +42,7 @@ pub use copilot_settings::{
 };
 pub use copilot_view::{CopilotActionSink, CopilotWindow};
 pub use overlay_view::RecordingOverlay;
+pub use settings_form::set_available_input_devices;
 
 const SIDEBAR_WIDTH: f32 = 250.0;
 const ROUTE_SCROLLBAR_WIDTH: f32 = 16.0;

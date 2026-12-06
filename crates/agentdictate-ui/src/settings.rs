@@ -42,6 +42,13 @@ macro_rules! settings_fields {
                     searchable: false,
                     read: string,
                 },
+                input_device: String {
+                    from: cloned,
+                    apply: value(trimmed),
+                    options: plain(input_device_options),
+                    searchable: true,
+                    read: string,
+                },
                 paste_shortcut: String {
                     from: cloned,
                     apply: validate_field(validated_paste_shortcut),

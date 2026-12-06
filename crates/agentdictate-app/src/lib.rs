@@ -71,6 +71,8 @@ pub use startup::{
 pub use startup::{
     clear_daemon_desktop, current_desktop_name, record_daemon_desktop, restart_daemon_service,
 };
+#[cfg(windows)]
+pub use system::available_input_devices;
 pub use system::{SystemDeliverer, SystemRecordingController};
 #[cfg(windows)]
 pub use tray::tray_notice_sink;

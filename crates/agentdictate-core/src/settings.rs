@@ -117,6 +117,8 @@ pub struct Settings {
     pub cleanup_prompt: String,
     pub hotkey: String,
     pub recording_mode: String,
+    #[serde(default)]
+    pub input_device: String,
     pub max_recording_seconds: u32,
     pub sound_feedback: bool,
     pub start_sound: bool,
@@ -227,6 +229,7 @@ impl Default for Settings {
             cleanup_prompt: DEFAULT_CLEANUP_PROMPT.into(),
             hotkey: "Ctrl+Space".into(),
             recording_mode: "toggle".into(),
+            input_device: String::new(),
             max_recording_seconds: 300,
             sound_feedback: false,
             start_sound: false,
@@ -270,48 +273,33 @@ impl From<&Settings> for SettingsSnapshot {
     }
 }
 
-fn default_transcription_prices() -> BTreeMap<String, TranscriptionPrice> {
-    [
-        ("gpt-transcribe", 0.0045),
-        ("gpt-live-transcribe", 0.017),
-        ("gpt-4o-transcribe", 0.006),
-        ("gpt-4o-mini-transcribe", 0.003),
-        ("whisper-1", 0.006),
-    ]
-    .into_iter()
-    .map(|(model, price)| {
-        (
-            model.into(),
-            TranscriptionPrice {
-                model_name: model.into(),
-                price_per_audio_minute: price,
-                currency: "USD".into(),
-            },
-        )
+#[derive(Clone, Debug, Deserialize)]
+struct ModelDefaults {
+    bundled_model_ids: Vec<String>,
+    transcription_prices: BTreeMap<String, TranscriptionPrice>,
+    cleanup_prices: BTreeMap<String, CleanupPrice>,
+}
+
+fn model_defaults() -> &'static ModelDefaults {
+    static DEFAULTS: std::sync::OnceLock<ModelDefaults> = std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(|| {
+        serde_json::from_str(include_str!("model_defaults.json"))
+            .expect("embedded model_defaults.json must be valid")
     })
-    .collect()
+}
+
+/// Bundled OpenAI model IDs shown before an account catalog refresh completes.
+#[must_use]
+pub fn bundled_model_ids() -> &'static [String] {
+    &model_defaults().bundled_model_ids
+}
+
+fn default_transcription_prices() -> BTreeMap<String, TranscriptionPrice> {
+    model_defaults().transcription_prices.clone()
 }
 
 fn default_cleanup_prices() -> BTreeMap<String, CleanupPrice> {
-    [
-        ("gpt-5.4-nano", 0.05, 0.40),
-        ("gpt-5.4-mini", 0.25, 2.00),
-        ("gpt-5.5", 1.25, 10.00),
-        ("gpt-5.6-luna", 0.20, 1.20),
-    ]
-    .into_iter()
-    .map(|(model, input, output)| {
-        (
-            model.into(),
-            CleanupPrice {
-                model_name: model.into(),
-                input_price_per_1m_tokens: input,
-                output_price_per_1m_tokens: output,
-                currency: "USD".into(),
-            },
-        )
-    })
-    .collect()
+    model_defaults().cleanup_prices.clone()
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

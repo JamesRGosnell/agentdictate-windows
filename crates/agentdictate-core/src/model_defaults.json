@@ -1,0 +1,59 @@
+{
+  "bundled_model_ids": [
+    "gpt-transcribe",
+    "gpt-4o-transcribe",
+    "gpt-4o-mini-transcribe",
+    "gpt-5.4-nano",
+    "gpt-5.4-mini",
+    "gpt-5.5",
+    "gpt-5.6-luna"
+  ],
+  "transcription_prices": {
+    "gpt-transcribe": {
+      "model_name": "gpt-transcribe",
+      "price_per_audio_minute": 0.0045,
+      "currency": "USD"
+    },
+    "gpt-live-transcribe": {
+      "model_name": "gpt-live-transcribe",
+      "price_per_audio_minute": 0.017,
+      "currency": "USD"
+    },
+    "gpt-4o-transcribe": {
+      "model_name": "gpt-4o-transcribe",
+      "price_per_audio_minute": 0.006,
+      "currency": "USD"
+    },
+    "gpt-4o-mini-transcribe": {
+      "model_name": "gpt-4o-mini-transcribe",
+      "price_per_audio_minute": 0.003,
+      "currency": "USD"
+    }
+  },
+  "cleanup_prices": {
+    "gpt-5.4-nano": {
+      "model_name": "gpt-5.4-nano",
+      "input_price_per_1m_tokens": 0.05,
+      "output_price_per_1m_tokens": 0.4,
+      "currency": "USD"
+    },
+    "gpt-5.4-mini": {
+      "model_name": "gpt-5.4-mini",
+      "input_price_per_1m_tokens": 0.25,
+      "output_price_per_1m_tokens": 2.0,
+      "currency": "USD"
+    },
+    "gpt-5.5": {
+      "model_name": "gpt-5.5",
+      "input_price_per_1m_tokens": 1.25,
+      "output_price_per_1m_tokens": 10.0,
+      "currency": "USD"
+    },
+    "gpt-5.6-luna": {
+      "model_name": "gpt-5.6-luna",
+      "input_price_per_1m_tokens": 0.2,
+      "output_price_per_1m_tokens": 1.2,
+      "currency": "USD"
+    }
+  }
+}

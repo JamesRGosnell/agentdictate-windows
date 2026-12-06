@@ -1,3 +1,5 @@
+use std::sync::RwLock;
+
 use gpui::{Context, Entity, SharedString, Subscription, Window, prelude::*};
 use gpui_component::{
     IndexPath,
@@ -571,6 +573,28 @@ fn language_options() -> Vec<SettingOption> {
         ("Korean (ko)", "ko"),
         ("Hindi (hi)", "hi"),
     ])
+}
+
+static AVAILABLE_INPUT_DEVICES: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Installs the host's discovered microphone names for the Settings picker.
+pub fn set_available_input_devices(devices: Vec<String>) {
+    *AVAILABLE_INPUT_DEVICES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = devices;
+}
+
+fn input_device_options() -> Vec<SettingOption> {
+    let mut options = vec![SettingOption::new("System default", "")];
+    let devices = AVAILABLE_INPUT_DEVICES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for name in devices.iter() {
+        if !name.trim().is_empty() {
+            options.push(SettingOption::new(name.clone(), name.clone()));
+        }
+    }
+    options
 }
 
 fn recording_mode_options() -> Vec<SettingOption> {
