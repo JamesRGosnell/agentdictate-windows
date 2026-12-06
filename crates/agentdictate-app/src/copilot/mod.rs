@@ -16,6 +16,8 @@ mod brain;
 mod calendar;
 #[cfg(windows)]
 mod check;
+#[cfg(windows)]
+mod drill;
 mod engine;
 mod follow_up;
 mod journal;
@@ -485,6 +487,16 @@ pub fn run_copilot_window(image: Option<&std::path::Path>) -> anyhow::Result<usi
 #[cfg(windows)]
 pub fn run_copilot_echo_test(speech: &std::path::Path) -> anyhow::Result<usize> {
     check::echo_test(speech)
+}
+
+#[cfg(windows)]
+pub fn run_copilot_drill(persona: Option<&str>, stress: bool) -> anyhow::Result<usize> {
+    if stress {
+        drill::run_stress()
+    } else {
+        drill::run_interactive(persona)?;
+        Ok(0)
+    }
 }
 
 /// When the dictation shortcut should open the copilot instead, returns why.

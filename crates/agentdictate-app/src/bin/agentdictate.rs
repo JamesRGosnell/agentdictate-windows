@@ -198,6 +198,21 @@ fn run() -> anyhow::Result<()> {
                 anyhow::ensure!(failures == 0, "the meeting window could not be read");
                 Ok(())
             }
+            Some("--drill") => {
+                let stress = args.iter().any(|arg| arg == "--stress");
+                let persona = args
+                    .iter()
+                    .find_map(|arg| arg.strip_prefix("--persona="))
+                    .or_else(|| {
+                        args.iter()
+                            .skip(2)
+                            .find(|arg| !arg.starts_with("--"))
+                            .map(String::as_str)
+                    });
+                let failures = agentdictate_app::run_copilot_drill(persona, stress)?;
+                anyhow::ensure!(failures == 0, "{failures} drill check(s) had warnings");
+                Ok(())
+            }
             Some(other) => anyhow::bail!("unknown copilot option: {other}"),
         };
     }

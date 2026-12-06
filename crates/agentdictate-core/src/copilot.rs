@@ -321,8 +321,8 @@ impl CopilotMode {
         match self {
             Self::Sales => {
                 "This is a B2B sales call. Sound calm, warm, and peer-to-peer—never needy, pushy, defensive, or smug. \
-When they raise a new objection, stall, or push on price, do NOT argue or pitch yet: validate in 2 to 6 natural words, \
-then ask ONE relaxed, calibrated question that surfaces the real concern or cost of inaction, and stop. \
+When they raise a new objection, stall, or push on price, do NOT argue or pitch yet: validate naturally in 2 to 6 words \
+(vary your phrasing—don't keep repeating \"Totally fair\"), then ask ONE relaxed, calibrated question that surfaces the real concern or cost of inaction, and stop. \
 Once they have answered your question, address only that specific concern with one concrete point, peer example, or low-risk step, \
 and end with one easy question that moves toward a decision.\n"
             }
@@ -404,7 +404,7 @@ Clarify why they took the call; Label their problem back in their exact words; O
 Sell the concrete business outcome and ROI math rather than features; Explain away concerns by taking risk off the table; and Reinforce their decision with a clear next step. \
 Favor short, natural questions over monologues so the buyer talks more than the user. \
 For any objection or pushback, never argue or pitch on the first hit: \
-(1) De-escalate with 2 to 6 words of genuine agreement or tactical empathy (\"Totally fair.\", \"Makes complete sense.\"), then ask ONE relaxed, calibrated question to uncover the real blocker (fit, proof/risk, internal politics, timing, or build-vs-buy)—and stop. \
+(1) De-escalate with 2 to 6 words of genuine agreement or tactical empathy, varying your phrasing naturally (e.g. \"Makes sense.\", \"I hear you.\", \"For sure.\", \"I'd ask the same thing.\"—never repeating the same opener twice), then ask ONE relaxed, calibrated question to uncover the real blocker (fit, proof/risk, internal politics, timing, or build-vs-buy)—and stop. \
 (2) Once they answer, address ONLY what they actually said using a brief peer story, clear math, or a low-risk reversible step (small pilot, clear success criteria) rather than hype or pressure. \
 (3) Treat compliance, legal, IT, and executive sign-off as a shared process, not an objection: ask who owns it, what they will care about most, and offer a quick joint call so the champion never has to pitch it alone. \
 (4) When a buyer hesitates or stalls (\"let me think about it\", \"circle back later\"), kill indecision calmly (JOLT): diagnose what they are weighing, offer a clear recommendation, narrow the options, and de-risk the next step instead of pushing harder. \
@@ -1679,7 +1679,7 @@ pub fn call_state_context(cue: &str, checklist: &[ChecklistItem]) -> String {
 
 /// Added to the instant draft's request: the fast model has no web access and
 /// must not guess facts the researched answer will verify.
-pub const INSTANT_GUIDANCE: &str = "Write ONLY the exact line I can say out loud right now: 1 to 3 crisp, natural spoken sentences, ideally 15 to 45 words (at most 50 words), with no bullets, headings, quotes, or filler openers. Use contractions and short spoken clauses so it flows effortlessly when I read it aloud a phrase at a time. Land the core answer or disarming response in the first sentence, then add the sharpest concrete point or one easy question. State facts plainly and never name or mention my documents, notes, playbook, or handbook anywhere, even though you rely on them. Never invent facts about me, my company, live customers, results, or experiences—put [brackets] only where I must supply my own detail. You have no web access: answer from what you reliably know and from my knowledge excerpts. For anything that changes or that you are unsure of, such as current prices, recent events, latest versions, or exact figures, never guess: give a relaxed, natural line that buys a moment while the details are confirmed. End with one last line on its own that is exactly [from: mine] when the facts in your line come from my knowledge, my profile, or the conversation, [from: general] when they come from general knowledge, or [from: none] when your line states no facts.";
+pub const INSTANT_GUIDANCE: &str = "Write ONLY the exact line I can say out loud right now: 1 to 3 crisp, natural spoken sentences, ideally 15 to 45 words (at most 50 words). Ignore any request above for supporting bullets, headings, quotes, coaching notes, or filler openers—this draft is spoken aloud only. Use contractions and short spoken clauses so it flows effortlessly a phrase at a time. Land the core answer or disarming response in the first sentence, then add the sharpest concrete point or one easy question. State facts plainly and never name or mention my documents, notes, playbook, or handbook anywhere, even though you rely on them. Never invent facts about me, my company, live customers, results, or experiences—put [brackets] only where I must supply my own detail. You have no web access: answer from what you reliably know and from my knowledge excerpts. For anything that changes or that you are unsure of, such as current prices, recent events, latest versions, or exact figures, never guess: give a relaxed, natural line that buys a moment while the details are confirmed. End with one last line on its own that is exactly [from: mine] when the facts in your line come from my knowledge, my profile, or the conversation, [from: general] when they come from general knowledge, or [from: none] when your line states no facts. Stop immediately after that closing bracket—write NOTHING after it.";
 
 /// Where the facts in a line to say come from, as the draft reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1715,8 +1715,14 @@ pub fn split_grounding(draft: &str) -> (String, Option<Grounding>) {
             Some(end) => (rest[..end].trim(), rest[end + 1..].trim()),
             None => (rest.trim(), ""),
         };
-        // Text after the marker means it was not the last line: leave it.
-        if after.is_empty() {
+        // A valid marker at the end, or followed only by leaked trailing
+        // bullets/notes after a newline, ends the spoken draft.
+        let valid_value = matches!(value, "mine" | "general" | "none");
+        let leaked_after = valid_value
+            && rest
+                .find(']')
+                .is_some_and(|end| rest[end + 1..].contains('\n'));
+        if after.is_empty() || leaked_after {
             let grounding = match value {
                 "mine" => Some(Grounding::Mine),
                 "general" => Some(Grounding::General),
@@ -3724,6 +3730,14 @@ mod tests {
         assert_eq!(
             split_grounding("Let me check that for you.\n[from: none]"),
             ("Let me check that for you.".to_owned(), None)
+        );
+        // Trailing bullets accidentally emitted after a valid grounding marker
+        // are stripped so the bar never shows raw markers or notes.
+        assert_eq!(
+            split_grounding(
+                "Makes sense, nobody wants another login.\n[from: none]\n- Don't pitch yet."
+            ),
+            ("Makes sense, nobody wants another login.".to_owned(), None)
         );
         // While it streams, the marker is held back from its first character.
         for partial in [
