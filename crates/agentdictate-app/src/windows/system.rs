@@ -38,13 +38,12 @@ mod ducking;
 use clipboard::Clipboard as _;
 
 const TARGET_SAMPLE_RATE: u32 = 16_000;
-/// Power-of-two capacity (~1.36 s at 48 kHz) so brief disk/OS stalls never drop audio.
-const RING_CAPACITY: usize = 65_536;
+/// Power-of-two capacity (~5.46 s at 48 kHz) so OS/disk hiccups never drop audio.
+const RING_CAPACITY: usize = 262_144;
 const RING_MASK: usize = RING_CAPACITY - 1;
 /// Cutoff below the 8 kHz Nyquist limit of 16 kHz output, suppressing high-frequency
 /// room noise and sibilants before downsampling.
 const ANTI_ALIAS_CUTOFF_HZ: f64 = 7_200.0;
-const WRITER_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Returns sorted, deduplicated Windows audio input device names for Settings.
 #[must_use]
@@ -58,7 +57,7 @@ pub fn available_input_devices() -> Vec<String> {
         .filter(|name| !name.is_empty())
         .collect();
     names.sort_unstable_by_key(|name| name.to_ascii_lowercase());
-    names.dedup();
+    names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     names
 }
 
@@ -87,15 +86,33 @@ impl SampleRing {
         }
     }
 
+    #[cfg(test)]
     fn push(&self, sample: f32) {
-        let write = self.write.load(Ordering::Relaxed);
+        self.push_batch(std::iter::once(sample));
+    }
+
+    /// Commits an entire callback batch with a single `Release` store on `write`.
+    fn push_batch(&self, samples: impl IntoIterator<Item = f32>) -> usize {
+        let mut write = self.write.load(Ordering::Relaxed);
         let read = self.read.load(Ordering::Acquire);
-        if write.wrapping_sub(read) >= RING_CAPACITY {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
+        let mut written = 0usize;
+        let mut overflow = 0u64;
+        for sample in samples {
+            if write.wrapping_sub(read) >= RING_CAPACITY {
+                overflow += 1;
+                continue;
+            }
+            self.slots[write & RING_MASK].store(sample.to_bits(), Ordering::Relaxed);
+            write = write.wrapping_add(1);
+            written += 1;
         }
-        self.slots[write & RING_MASK].store(sample.to_bits(), Ordering::Relaxed);
-        self.write.store(write.wrapping_add(1), Ordering::Release);
+        if written > 0 {
+            self.write.store(write, Ordering::Release);
+        }
+        if overflow > 0 {
+            self.dropped.fetch_add(overflow, Ordering::Relaxed);
+        }
+        written
     }
 
     fn pop_into(&self, out: &mut Vec<f32>) -> usize {
@@ -160,10 +177,25 @@ impl BiquadLowPass {
 
     #[inline]
     fn process(&mut self, input: f32) -> f32 {
-        let x = f64::from(input);
+        // Non-finite samples from a glitchy audio driver would otherwise latch
+        // the recursive biquad state into NaN for the rest of the recording.
+        let x = if input.is_finite() {
+            f64::from(input)
+        } else {
+            0.0
+        };
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
+        let mut z1 = self.b1 * x - self.a1 * y + self.z2;
+        let mut z2 = self.b2 * x - self.a2 * y;
+        // Flush near-zero values to avoid subnormal slowdown on quiet passages.
+        if z1.abs() < 1e-18 {
+            z1 = 0.0;
+        }
+        if z2.abs() < 1e-18 {
+            z2 = 0.0;
+        }
+        self.z1 = z1;
+        self.z2 = z2;
         y as f32
     }
 }
@@ -257,7 +289,7 @@ impl AudioWriter {
         if self.samples > 0
             && let Some(ready) = self.ready.take()
         {
-            let _ = ready.send(Ok(()));
+            let _ = ready.try_send(Ok(()));
         }
         Ok(())
     }
@@ -280,6 +312,7 @@ fn build_stream<T: cpal::SizedSample + cpal::Sample + Send + 'static>(
     config: &cpal::StreamConfig,
     ring: Arc<SampleRing>,
     stream_error: Arc<Mutex<Option<String>>>,
+    writer_thread: std::thread::Thread,
     runtime: PathBuf,
     id: JobId,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
@@ -288,6 +321,7 @@ where
 {
     let channels = config.channels as usize;
     let error_ring = Arc::clone(&ring);
+    let error_writer = writer_thread.clone();
     device.build_input_stream(
         config,
         move |data: &[T], _| {
@@ -295,13 +329,15 @@ where
                 return;
             }
             // Real-time audio callback: strictly lock-free, no allocations, no disk I/O.
-            for frame in data.chunks_exact(channels) {
-                let mono = frame
+            let written = ring.push_batch(data.chunks_exact(channels).map(|frame| {
+                frame
                     .iter()
                     .map(|sample| sample.to_sample::<f32>())
                     .sum::<f32>()
-                    / channels as f32;
-                ring.push(mono);
+                    / channels as f32
+            }));
+            if written > 0 {
+                writer_thread.unpark();
             }
         },
         move |error| {
@@ -318,6 +354,7 @@ where
                 })
                 .unwrap_or(false);
             error_ring.close();
+            error_writer.unpark();
             if first_error {
                 let runtime = runtime.clone();
                 std::thread::spawn(move || audio_error(&runtime, id, &message));
@@ -350,24 +387,142 @@ fn select_input_device(preferred: &str) -> Result<cpal::Device, ExternalError> {
         ExternalError::new("No default microphone is available. Check Windows microphone settings.")
     })
 }
-fn start_capture(
+
+struct WavWriterConfig {
+    writer: hound::WavWriter<BufWriter<File>>,
+    sample_rate: u32,
+    ready: Option<Reply<()>>,
+    ring: Arc<SampleRing>,
+    stream_error: Arc<Mutex<Option<String>>>,
+    startup_aborted: Arc<AtomicBool>,
+    runtime: PathBuf,
     id: JobId,
-    path: PathBuf,
-    input_device: String,
+}
+
+fn spawn_wav_writer_thread(
+    config: WavWriterConfig,
+) -> Result<std::thread::JoinHandle<Result<u64, ExternalError>>, ExternalError> {
+    let WavWriterConfig {
+        writer,
+        sample_rate,
+        ready,
+        ring,
+        stream_error,
+        startup_aborted,
+        runtime,
+        id,
+    } = config;
+    std::thread::Builder::new()
+        .name("agentdictate-wav-writer".into())
+        .spawn(move || {
+            let mut audio_writer = AudioWriter::new(writer, sample_rate, ready);
+            let mut batch = Vec::with_capacity(4096);
+            let mut logged_drops = false;
+            loop {
+                let popped = ring.pop_into(&mut batch);
+                if popped > 0 {
+                    if !logged_drops {
+                        let dropped = ring.dropped();
+                        if dropped > 0 {
+                            logged_drops = true;
+                            tracing::warn!(
+                                %id,
+                                dropped,
+                                "audio ring buffer overflowed while writer caught up"
+                            );
+                        }
+                    }
+                    for &sample in &batch {
+                        if let Err(error) = audio_writer.frame(sample) {
+                            let message = error.to_string();
+                            if let Some(ready) = audio_writer.ready.take() {
+                                let _ = ready.try_send(Err(ExternalError::new(message.clone())));
+                            }
+                            ring.close();
+                            // Notify the daemon on a separate thread so its recorder.finish()
+                            // does not deadlock waiting to join this writer thread.
+                            let notify_runtime = runtime.clone();
+                            let notify_message = message.clone();
+                            std::thread::spawn(move || {
+                                audio_error(&notify_runtime, id, &notify_message)
+                            });
+                            return Err(ExternalError::new(message));
+                        }
+                    }
+                    // Flush every drained WASAPI batch (~10 ms) off the real-time
+                    // callback so the overlay waveform and live transcription stay real-time.
+                    if let Err(error) = audio_writer.flush() {
+                        let message = error.to_string();
+                        if let Some(ready) = audio_writer.ready.take() {
+                            let _ = ready.try_send(Err(ExternalError::new(message.clone())));
+                        }
+                        ring.close();
+                        let notify_runtime = runtime.clone();
+                        let notify_message = message.clone();
+                        std::thread::spawn(move || {
+                            audio_error(&notify_runtime, id, &notify_message)
+                        });
+                        return Err(ExternalError::new(message));
+                    }
+                    continue;
+                }
+                if ring.is_closed() {
+                    break;
+                }
+                std::thread::park_timeout(Duration::from_millis(5));
+            }
+            if let Some(message) = stream_error.lock().ok().and_then(|slot| slot.clone()) {
+                if let Some(ready) = audio_writer.ready.take() {
+                    let _ = ready.try_send(Err(ExternalError::new(message.clone())));
+                }
+                return Err(ExternalError::new(message));
+            }
+            if !startup_aborted.load(Ordering::Acquire)
+                && let Some(ready) = audio_writer.ready.take()
+            {
+                let _ = ready.try_send(Err(ExternalError::new(
+                    "The microphone did not capture any audio.",
+                )));
+            }
+            let dropped = ring.dropped();
+            if dropped > 0 {
+                tracing::warn!(%id, dropped, "dropped audio samples while writer caught up");
+            }
+            audio_writer
+                .finalize()
+                .map_err(|e| ExternalError::new(e.to_string()))
+        })
+        .map_err(|e| ExternalError::new(e.to_string()))
+}
+
+fn start_capture_on_device(
+    device: &cpal::Device,
+    id: JobId,
+    path: &Path,
     ready: Reply<()>,
     runtime: PathBuf,
 ) -> Result<Capture, ExternalError> {
-    let device = select_input_device(&input_device)?;
     let supported = device
         .default_input_config()
         .map_err(|e| ExternalError::new(e.to_string()))?;
     let format = supported.sample_format();
+    if !matches!(
+        format,
+        cpal::SampleFormat::F32
+            | cpal::SampleFormat::I16
+            | cpal::SampleFormat::U16
+            | cpal::SampleFormat::I32
+    ) {
+        return Err(ExternalError::new(format!(
+            "Unsupported microphone sample format: {format}"
+        )));
+    }
     let config: cpal::StreamConfig = supported.into();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| ExternalError::new(e.to_string()))?;
     }
     let writer = hound::WavWriter::create(
-        &path,
+        path,
         hound::WavSpec {
             channels: 1,
             sample_rate: TARGET_SAMPLE_RATE,
@@ -378,117 +533,73 @@ fn start_capture(
     .map_err(|e| ExternalError::new(e.to_string()))?;
     let ring = Arc::new(SampleRing::new());
     let stream_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let writer_ring = Arc::clone(&ring);
-    let writer_error = Arc::clone(&stream_error);
-    let writer_runtime = runtime.clone();
+    let startup_aborted = Arc::new(AtomicBool::new(false));
     let sample_rate = config.sample_rate.0;
-    let writer_thread = std::thread::Builder::new()
-        .name("agentdictate-wav-writer".into())
-        .spawn(move || {
-            let mut audio_writer = AudioWriter::new(writer, sample_rate, Some(ready));
-            let mut batch = Vec::with_capacity(4096);
-            let mut last_flush = Instant::now();
-            loop {
-                let popped = writer_ring.pop_into(&mut batch);
-                if popped > 0 {
-                    for &sample in &batch {
-                        if let Err(error) = audio_writer.frame(sample) {
-                            let message = error.to_string();
-                            if let Some(ready) = audio_writer.ready.take() {
-                                let _ = ready.send(Err(ExternalError::new(message.clone())));
-                            }
-                            writer_ring.close();
-                            audio_error(&writer_runtime, id, &message);
-                            return Err(ExternalError::new(message));
-                        }
-                    }
-                    if audio_writer.ready.is_some() || last_flush.elapsed() >= WRITER_FLUSH_INTERVAL
-                    {
-                        if let Err(error) = audio_writer.flush() {
-                            let message = error.to_string();
-                            if let Some(ready) = audio_writer.ready.take() {
-                                let _ = ready.send(Err(ExternalError::new(message.clone())));
-                            }
-                            writer_ring.close();
-                            audio_error(&writer_runtime, id, &message);
-                            return Err(ExternalError::new(message));
-                        }
-                        last_flush = Instant::now();
-                    }
-                    continue;
-                }
-                if writer_ring.is_closed() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            if let Some(message) = writer_error.lock().ok().and_then(|slot| slot.clone()) {
-                if let Some(ready) = audio_writer.ready.take() {
-                    let _ = ready.send(Err(ExternalError::new(message.clone())));
-                }
-                return Err(ExternalError::new(message));
-            }
-            if let Some(ready) = audio_writer.ready.take() {
-                let _ = ready.send(Err(ExternalError::new(
-                    "The microphone did not capture any audio.",
-                )));
-            }
-            let dropped = writer_ring.dropped();
-            if dropped > 0 {
-                tracing::warn!(%id, dropped, "dropped audio samples while writer caught up");
-            }
-            audio_writer
-                .finalize()
-                .map_err(|e| ExternalError::new(e.to_string()))
-        })
-        .map_err(|e| ExternalError::new(e.to_string()))?;
-    let stream = match format {
+    let writer_thread = spawn_wav_writer_thread(WavWriterConfig {
+        writer,
+        sample_rate,
+        ready: Some(ready),
+        ring: Arc::clone(&ring),
+        stream_error: Arc::clone(&stream_error),
+        startup_aborted: Arc::clone(&startup_aborted),
+        runtime: runtime.clone(),
+        id,
+    })?;
+    let writer_handle = writer_thread.thread().clone();
+    let stream_result = match format {
         cpal::SampleFormat::F32 => build_stream::<f32>(
-            &device,
+            device,
             &config,
             Arc::clone(&ring),
             Arc::clone(&stream_error),
+            writer_handle,
             runtime,
             id,
         ),
         cpal::SampleFormat::I16 => build_stream::<i16>(
-            &device,
+            device,
             &config,
             Arc::clone(&ring),
             Arc::clone(&stream_error),
+            writer_handle,
             runtime,
             id,
         ),
         cpal::SampleFormat::U16 => build_stream::<u16>(
-            &device,
+            device,
             &config,
             Arc::clone(&ring),
             Arc::clone(&stream_error),
+            writer_handle,
             runtime,
             id,
         ),
         cpal::SampleFormat::I32 => build_stream::<i32>(
-            &device,
+            device,
             &config,
             Arc::clone(&ring),
             Arc::clone(&stream_error),
+            writer_handle,
             runtime,
             id,
         ),
-        _ => {
+        _ => unreachable!("checked above"),
+    };
+    let stream = match stream_result {
+        Ok(stream) => stream,
+        Err(error) => {
+            startup_aborted.store(true, Ordering::Release);
             ring.close();
+            writer_thread.thread().unpark();
             let _ = writer_thread.join();
-            return Err(ExternalError::new(format!(
-                "Unsupported microphone sample format: {format}"
-            )));
+            return Err(ExternalError::new(error.to_string()));
         }
-    }
-    .map_err(|e| {
-        ring.close();
-        ExternalError::new(e.to_string())
-    })?;
+    };
     if let Err(error) = stream.play() {
+        startup_aborted.store(true, Ordering::Release);
+        drop(stream);
         ring.close();
+        writer_thread.thread().unpark();
         let _ = writer_thread.join();
         return Err(ExternalError::new(error.to_string()));
     }
@@ -500,13 +611,56 @@ fn start_capture(
         id,
     })
 }
+
+fn start_capture(
+    id: JobId,
+    path: PathBuf,
+    input_device: String,
+    ready: Reply<()>,
+    runtime: PathBuf,
+    cached_device: &mut Option<(String, cpal::Device)>,
+) -> Result<Capture, ExternalError> {
+    let preferred = input_device.trim();
+    if preferred.is_empty() {
+        *cached_device = None;
+        let device = select_input_device("")?;
+        return start_capture_on_device(&device, id, &path, ready, runtime);
+    }
+    if let Some((cached_name, device)) = cached_device.as_ref()
+        && cached_name.eq_ignore_ascii_case(preferred)
+    {
+        match start_capture_on_device(device, id, &path, ready.clone(), runtime.clone()) {
+            Ok(capture) => return Ok(capture),
+            Err(error) => {
+                tracing::debug!(
+                    input_device = %preferred,
+                    %error,
+                    "cached microphone handle failed; re-enumerating input devices"
+                );
+                *cached_device = None;
+            }
+        }
+    }
+    let device = select_input_device(preferred)?;
+    let capture = start_capture_on_device(&device, id, &path, ready, runtime)?;
+    if device
+        .name()
+        .ok()
+        .is_some_and(|name| name.trim().eq_ignore_ascii_case(preferred))
+    {
+        *cached_device = Some((preferred.to_owned(), device));
+    }
+    Ok(capture)
+}
 fn finish_capture(mut capture: Capture) -> Result<CapturedRecording, ExternalError> {
     drop(capture.stream);
     capture.ring.close();
-    let samples = capture
+    let handle = capture
         .writer_thread
         .take()
-        .ok_or_else(|| ExternalError::new("audio writer thread missing"))?
+        .ok_or_else(|| ExternalError::new("audio writer thread missing"))?;
+    handle.thread().unpark();
+    let samples = handle
         .join()
         .map_err(|_| ExternalError::new("audio writer thread panicked"))??;
     if let Some(failure) = capture
@@ -535,12 +689,13 @@ impl SystemRecordingController {
             .name("agentdictate-wasapi".into())
             .spawn(move || {
                 let mut active: Option<Capture> = None;
+                let mut cached_device: Option<(String, cpal::Device)> = None;
                 while let Ok(command) = incoming.recv() {
                     match command {
                         AudioCommand::Start(id, path, input_device, reply) => {
                             if active.is_some() {
-                                let _ =
-                                    reply.send(Err(ExternalError::new("recording already active")));
+                                let _ = reply
+                                    .try_send(Err(ExternalError::new("recording already active")));
                                 continue;
                             }
                             match start_capture(
@@ -549,10 +704,11 @@ impl SystemRecordingController {
                                 input_device,
                                 reply.clone(),
                                 runtime.clone(),
+                                &mut cached_device,
                             ) {
                                 Ok(capture) => active = Some(capture),
                                 Err(error) => {
-                                    let _ = reply.send(Err(error));
+                                    let _ = reply.try_send(Err(error));
                                 }
                             }
                         }
@@ -563,7 +719,7 @@ impl SystemRecordingController {
                             } else {
                                 Err(ExternalError::new("recording is not active"))
                             };
-                            let _ = reply.send(result);
+                            let _ = reply.try_send(result);
                         }
                     }
                 }
@@ -597,13 +753,17 @@ impl Recorder for SystemRecordingController {
                 reply,
             ))
             .map_err(|e| ExternalError::new(e.to_string()))?;
-        match result.recv_timeout(Duration::from_secs(10)) {
+        let outcome = result.recv_timeout(Duration::from_secs(10));
+        // Drop the receiver before finishing so a late writer flush cannot
+        // block trying to reply while finish_capture waits to join it.
+        drop(result);
+        match outcome {
             Ok(Ok(())) => Ok(()),
-            result => {
-                let error = match result {
+            outcome => {
+                let error = match outcome {
                     Ok(Err(e)) => e,
                     Err(e) => ExternalError::new(e.to_string()),
-                    _ => unreachable!(),
+                    Ok(Ok(())) => unreachable!(),
                 };
                 let _ = self.finish(job);
                 Err(error)
@@ -1187,5 +1347,118 @@ mod tests {
         }
         assert_eq!(ring.dropped(), 7);
         assert_eq!(ring.pop_into(&mut out), RING_CAPACITY);
+    }
+
+    #[test]
+    fn anti_alias_filter_recovers_from_non_finite_samples() {
+        let mut filter = AntiAliasFilter::for_input_rate(48_000);
+        let _ = filter.process(f32::NAN);
+        let _ = filter.process(f32::INFINITY);
+        let _ = filter.process(f32::NEG_INFINITY);
+        let mut last = 0.0_f32;
+        for _ in 0..64 {
+            last = filter.process(0.5);
+            assert!(last.is_finite(), "filter latched non-finite output: {last}");
+        }
+        assert!(last > 0.25, "filter latched to silence after NaN: {last}");
+    }
+
+    #[test]
+    fn writer_thread_flushes_new_audio_to_disk_immediately() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("realtime.wav");
+        let writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: TARGET_SAMPLE_RATE,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        let ring = Arc::new(SampleRing::new());
+        let stream_error = Arc::new(Mutex::new(None));
+        let startup_aborted = Arc::new(AtomicBool::new(false));
+        let (reply, ready) = mpsc::sync_channel(1);
+        let handle = spawn_wav_writer_thread(WavWriterConfig {
+            writer,
+            sample_rate: TARGET_SAMPLE_RATE,
+            ready: Some(reply),
+            ring: Arc::clone(&ring),
+            stream_error,
+            startup_aborted,
+            runtime: directory.path().to_path_buf(),
+            id: JobId::new(),
+        })
+        .unwrap();
+
+        // First batch marks readiness and flushes to disk immediately.
+        ring.push_batch(std::iter::repeat_n(0.25_f32, 160));
+        handle.thread().unpark();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let first_len = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            first_len >= 44 + 320,
+            "first batch not flushed: {first_len}"
+        );
+
+        // Second batch (after readiness) must also hit disk immediately, never
+        // waiting for a 100 ms flush timer.
+        let started = std::time::Instant::now();
+        ring.push_batch(std::iter::repeat_n(0.5_f32, 160));
+        handle.thread().unpark();
+        while std::fs::metadata(&path).unwrap().len() <= first_len {
+            assert!(
+                started.elapsed() < Duration::from_millis(50),
+                "subsequent audio batch did not flush to WAV promptly"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        ring.close();
+        handle.thread().unpark();
+        let samples = handle.join().unwrap().unwrap();
+        assert_eq!(samples, 320);
+    }
+
+    #[test]
+    fn startup_abort_does_not_overwrite_ready_channel_with_no_audio() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("aborted.wav");
+        let writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: TARGET_SAMPLE_RATE,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        let ring = Arc::new(SampleRing::new());
+        let stream_error = Arc::new(Mutex::new(None));
+        let startup_aborted = Arc::new(AtomicBool::new(false));
+        let (reply, ready) = mpsc::sync_channel(1);
+        let handle = spawn_wav_writer_thread(WavWriterConfig {
+            writer,
+            sample_rate: TARGET_SAMPLE_RATE,
+            ready: Some(reply),
+            ring: Arc::clone(&ring),
+            stream_error,
+            startup_aborted: Arc::clone(&startup_aborted),
+            runtime: directory.path().to_path_buf(),
+            id: JobId::new(),
+        })
+        .unwrap();
+
+        startup_aborted.store(true, Ordering::Release);
+        ring.close();
+        handle.thread().unpark();
+        let _ = handle.join().unwrap();
+        assert!(matches!(
+            ready.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 }

@@ -3,6 +3,7 @@
     "gpt-transcribe",
     "gpt-4o-transcribe",
     "gpt-4o-mini-transcribe",
+    "whisper-1",
     "gpt-5.4-nano",
     "gpt-5.4-mini",
     "gpt-5.5",
@@ -27,6 +28,11 @@
     "gpt-4o-mini-transcribe": {
       "model_name": "gpt-4o-mini-transcribe",
       "price_per_audio_minute": 0.003,
+      "currency": "USD"
+    },
+    "whisper-1": {
+      "model_name": "whisper-1",
+      "price_per_audio_minute": 0.006,
       "currency": "USD"
     }
   },

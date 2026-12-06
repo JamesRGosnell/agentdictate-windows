@@ -64,7 +64,7 @@ fn run(argument: Option<String>, paths: AppPaths) -> anyhow::Result<()> {
 
 fn run_daemon(paths: AppPaths) -> anyhow::Result<()> {
     #[cfg(windows)]
-    let _desktop_guard = {
+    {
         let desktop = agentdictate_app::current_desktop_name();
         tracing::info!(?desktop, "native daemon starting");
         if let Some(name) = desktop.as_deref()
@@ -75,6 +75,16 @@ fn run_daemon(paths: AppPaths) -> anyhow::Result<()> {
                 "daemon started on a non-Default desktop; global shortcuts and the tray icon require WinSta0\\Default"
             );
         }
+    }
+    #[cfg(not(windows))]
+    tracing::info!("native daemon starting");
+    let runtime = paths.runtime.clone();
+    let server = IpcServer::bind(&paths.runtime)?;
+    // Record and guard the desktop marker only after acquiring the IPC lock so
+    // a duplicate `--service` launch can never overwrite or delete the active
+    // daemon's marker.
+    #[cfg(windows)]
+    let _desktop_guard = {
         agentdictate_app::record_daemon_desktop(&paths.runtime);
         struct DesktopMarkerGuard(std::path::PathBuf);
         impl Drop for DesktopMarkerGuard {
@@ -84,10 +94,6 @@ fn run_daemon(paths: AppPaths) -> anyhow::Result<()> {
         }
         DesktopMarkerGuard(paths.runtime.clone())
     };
-    #[cfg(not(windows))]
-    tracing::info!("native daemon starting");
-    let runtime = paths.runtime.clone();
-    let server = IpcServer::bind(&paths.runtime)?;
     let mut process = AgentProcess::open(paths)?;
     let overlay_presenter = match std::env::current_exe()
         .map_err(anyhow::Error::from)

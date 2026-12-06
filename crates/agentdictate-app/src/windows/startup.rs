@@ -1,7 +1,9 @@
 use agentdictate_core::ClientCommand;
 use agentdictate_runtime::IpcClient;
 use std::{
+    ffi::OsStr,
     io,
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -20,6 +22,9 @@ const DAEMON_DESKTOP_FILE: &str = "daemon-desktop.txt";
 const KEEP_DESKTOP_ENV: &str = "AGENTDICTATE_KEEP_DESKTOP";
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
+}
+fn wide_os(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain(Some(0)).collect()
 }
 pub fn sync_startup_with_systemctl(
     entry: &Path,
@@ -113,7 +118,11 @@ fn quote_argument(arg: &str) -> String {
 }
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-const STILL_ACTIVE: u32 = 259;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+/// `STATUS_DLL_INIT_FAILED`: returned when `user32.dll` cannot attach to the
+/// requested window station/desktop (for example, `WinSta0\Default` from a
+/// restricted ACL context).
+const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
 
 /// Name of the Windows desktop the calling thread is currently attached to
 /// (for example `"Default"` or an agent sandbox `"exebox-..."`).
@@ -155,49 +164,101 @@ fn daemon_desktop_path(runtime: &Path) -> PathBuf {
     runtime.join(DAEMON_DESKTOP_FILE)
 }
 
-/// Records the desktop the running daemon attached to, so launchers on the
-/// interactive `Default` desktop can detect and heal a stranded daemon.
+fn format_daemon_desktop_marker(pid: u32, desktop: &str) -> String {
+    format!("{pid}\t{desktop}")
+}
+
+fn parse_daemon_desktop_marker(raw: &str) -> (Option<u32>, Option<&str>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    if let Some((pid_str, desktop)) = trimmed.split_once('\t') {
+        let pid = pid_str.trim().parse::<u32>().ok();
+        let desktop = desktop.trim();
+        let desktop = (!desktop.is_empty()).then_some(desktop);
+        if pid.is_some() {
+            return (pid, desktop);
+        }
+    }
+    (None, Some(trimmed))
+}
+
+fn read_daemon_desktop_marker(runtime: &Path) -> Option<(Option<u32>, Option<String>)> {
+    let raw = std::fs::read_to_string(daemon_desktop_path(runtime)).ok()?;
+    let (pid, desktop) = parse_daemon_desktop_marker(&raw);
+    Some((pid, desktop.map(str::to_owned)))
+}
+
+/// Records the PID and desktop the running daemon attached to, so launchers on
+/// the interactive `Default` desktop can detect and heal a stranded daemon.
 pub fn record_daemon_desktop(runtime: &Path) {
     let Some(name) = current_desktop_name() else {
+        clear_daemon_desktop_for_pid(runtime, std::process::id());
         return;
     };
+    let marker = format_daemon_desktop_marker(std::process::id(), &name);
     if let Err(error) =
-        agentdictate_runtime::write_atomic(&daemon_desktop_path(runtime), name.as_bytes(), 0o600)
+        agentdictate_runtime::write_atomic(&daemon_desktop_path(runtime), marker.as_bytes(), 0o600)
     {
         tracing::warn!(%error, "could not record daemon desktop name");
     }
 }
 
-/// Removes the desktop marker when the daemon exits cleanly.
+/// Removes the desktop marker only when it belongs to `pid` (or predates PID
+/// tagging), preventing an exiting daemon during restart from deleting a
+/// freshly spawned daemon's marker.
+fn clear_daemon_desktop_for_pid(runtime: &Path, pid: u32) {
+    let path = daemon_desktop_path(runtime);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let (recorded_pid, _) = parse_daemon_desktop_marker(&raw);
+        if let Some(recorded_pid) = recorded_pid
+            && recorded_pid != pid
+        {
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// Removes the desktop marker when the current daemon process exits cleanly.
 pub fn clear_daemon_desktop(runtime: &Path) {
-    let _ = std::fs::remove_file(daemon_desktop_path(runtime));
+    clear_daemon_desktop_for_pid(runtime, std::process::id());
 }
 
 /// Returns the wrong desktop name when a running daemon is stranded off the
 /// interactive `Default` desktop.
-fn wrong_desktop(recorded: Option<&str>, current: Option<&str>) -> Option<String> {
+fn wrong_desktop(recorded: Option<&str>) -> Option<String> {
     let recorded = recorded.map(str::trim).filter(|name| !name.is_empty());
-    let current = current.map(str::trim).filter(|name| !name.is_empty());
     match recorded {
         Some(name) if !name.eq_ignore_ascii_case(DEFAULT_DESKTOP_NAME) => Some(name.to_owned()),
-        // An older daemon without a desktop marker started from an isolated
-        // desktop cannot be distinguished unless the caller itself is on
-        // Default and explicitly requests a restart.
-        _ => match current {
-            Some(_) => None,
-            None => None,
-        },
+        _ => None,
     }
 }
 
 fn daemon_on_wrong_desktop(runtime: &Path) -> Option<String> {
-    let recorded = std::fs::read_to_string(daemon_desktop_path(runtime)).ok();
-    wrong_desktop(recorded.as_deref(), current_desktop_name().as_deref())
+    if std::env::var_os(KEEP_DESKTOP_ENV).is_some() {
+        return None;
+    }
+    let (_, desktop) = read_daemon_desktop_marker(runtime)?;
+    wrong_desktop(desktop.as_deref())
 }
 
 struct ProcessHandle(HANDLE);
 
 impl ProcessHandle {
+    fn open_for_wait(pid: u32) -> Option<Self> {
+        // SAFETY: `OpenProcess` returns either NULL or a handle closed on Drop.
+        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        (!handle.is_null()).then_some(Self(handle))
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let millis = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: `self.0` is a valid process handle owned by this guard.
+        unsafe { WaitForSingleObject(self.0, millis) == WAIT_OBJECT_0 }
+    }
+
     fn try_exit_code(&self) -> io::Result<Option<u32>> {
         // SAFETY: `self.0` is a valid process handle owned by this guard.
         unsafe {
@@ -207,7 +268,7 @@ impl ProcessHandle {
                     if GetExitCodeProcess(self.0, &mut code) == 0 {
                         return Err(io::Error::last_os_error());
                     }
-                    Ok((code != STILL_ACTIVE).then_some(code))
+                    Ok(Some(code))
                 }
                 WAIT_TIMEOUT => Ok(None),
                 _ => Err(io::Error::last_os_error()),
@@ -227,12 +288,33 @@ impl Drop for ProcessHandle {
     }
 }
 
-fn daemon_command_line(executable: &Path) -> String {
-    format!(
-        "{} {}",
-        quote_argument(&executable.to_string_lossy()),
-        quote_argument(SERVICE_ARGUMENT)
-    )
+fn quote_wide_argument(arg: &OsStr) -> Vec<u16> {
+    let mut result = vec![b'"' as u16];
+    let mut slashes = 0usize;
+    for unit in arg.encode_wide() {
+        if unit == b'\\' as u16 {
+            slashes += 1;
+            continue;
+        }
+        if unit == b'"' as u16 {
+            result.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2 + 1));
+        } else {
+            result.extend(std::iter::repeat_n(b'\\' as u16, slashes));
+        }
+        slashes = 0;
+        result.push(unit);
+    }
+    result.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
+    result.push(b'"' as u16);
+    result
+}
+
+fn daemon_command_line_wide(executable: &Path) -> Vec<u16> {
+    let mut cmd = quote_wide_argument(executable.as_os_str());
+    cmd.push(b' ' as u16);
+    cmd.extend(quote_wide_argument(OsStr::new(SERVICE_ARGUMENT)));
+    cmd.push(0);
+    cmd
 }
 
 fn spawn_daemon_on_desktop(
@@ -240,9 +322,13 @@ fn spawn_daemon_on_desktop(
     flags: u32,
     desktop: Option<&str>,
 ) -> io::Result<ProcessHandle> {
-    let app = wide(&executable.to_string_lossy());
-    let mut cmd = wide(&daemon_command_line(executable));
+    let app = wide_os(executable.as_os_str());
+    let mut cmd = daemon_command_line_wide(executable);
     let mut desktop_wide = desktop.map(wide);
+    let cwd = executable
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| wide_os(parent.as_os_str()));
     // SAFETY: all wide string pointers remain valid for the duration of
     // CreateProcessW; returned thread handle is closed immediately and the
     // process handle is wrapped in `ProcessHandle`.
@@ -261,7 +347,7 @@ fn spawn_daemon_on_desktop(
             0,
             flags,
             std::ptr::null(),
-            std::ptr::null(),
+            cwd.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
             &startup,
             &mut info,
         );
@@ -291,19 +377,40 @@ fn spawn_outside_job<T>(mut spawn: impl FnMut(u32) -> io::Result<T>) -> io::Resu
     }
 }
 
-fn stop_running_daemon(runtime: &Path, timeout: Duration) {
+fn stop_running_daemon(runtime: &Path, timeout: Duration) -> anyhow::Result<()> {
+    let old_pid = read_daemon_desktop_marker(runtime).and_then(|(pid, _)| pid);
+    let old_process = old_pid.and_then(ProcessHandle::open_for_wait);
     if let Ok((mut client, _)) = IpcClient::connect(runtime) {
         let _ = client.send(ClientCommand::quit(1));
     } else {
-        return;
+        return Ok(());
     }
     let deadline = Instant::now() + timeout;
+    let mut ipc_gone = false;
     while Instant::now() < deadline {
         if IpcClient::connect(runtime).is_err() {
-            return;
+            ipc_gone = true;
+            break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    if !ipc_gone {
+        anyhow::bail!(
+            "Existing AgentDictate daemon did not stop within {}s",
+            timeout.as_secs()
+        );
+    }
+    if let Some(process) = old_process {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !process.wait(remaining) {
+            anyhow::bail!(
+                "Existing AgentDictate daemon (PID {}) did not finish exiting within {}s",
+                old_pid.unwrap_or_default(),
+                timeout.as_secs()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Cleanly stops any running daemon and launches a fresh one on `WinSta0\Default`.
@@ -312,8 +419,8 @@ pub fn restart_daemon_service(
     service: &Path,
     executable: &Path,
 ) -> anyhow::Result<()> {
-    stop_running_daemon(runtime, Duration::from_secs(5));
-    clear_daemon_desktop(runtime);
+    stop_running_daemon(runtime, Duration::from_secs(5))?;
+    let _ = std::fs::remove_file(daemon_desktop_path(runtime));
     bootstrap_daemon_service(runtime, service, executable)
 }
 
@@ -328,45 +435,57 @@ pub fn bootstrap_daemon_service(
                 desktop = %wrong,
                 "AgentDictate daemon is running on a non-interactive desktop; restarting it on Default"
             );
-            stop_running_daemon(runtime, Duration::from_secs(5));
-            clear_daemon_desktop(runtime);
+            stop_running_daemon(runtime, Duration::from_secs(5))?;
+            let _ = std::fs::remove_file(daemon_desktop_path(runtime));
         } else {
             return Ok(());
         }
     }
-    let target_desktop = if std::env::var_os(KEEP_DESKTOP_ENV).is_some() {
-        None
-    } else {
-        Some(INTERACTIVE_DESKTOP)
-    };
-    let child = spawn_outside_job(|flags| {
-        spawn_daemon_on_desktop(executable, flags, target_desktop)
-    })
-    .or_else(|error| {
-        if target_desktop.is_some() {
-            tracing::warn!(
-                %error,
-                "could not target WinSta0\\Default directly; retrying with inherited desktop"
-            );
-            spawn_outside_job(|flags| spawn_daemon_on_desktop(executable, flags, None))
-        } else {
-            Err(error)
-        }
-    })?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let prefer_interactive = std::env::var_os(KEEP_DESKTOP_ENV).is_none();
+    let mut target_desktop = prefer_interactive.then_some(INTERACTIVE_DESKTOP);
+    let mut retried_inherited = false;
     loop {
-        if IpcClient::connect(runtime).is_ok() {
-            return Ok(());
+        let child = spawn_outside_job(|flags| {
+            spawn_daemon_on_desktop(executable, flags, target_desktop)
+        })
+        .or_else(|error| {
+            if target_desktop.is_some() {
+                tracing::warn!(
+                    %error,
+                    "could not target WinSta0\\Default directly; retrying with inherited desktop"
+                );
+                target_desktop = None;
+                retried_inherited = true;
+                spawn_outside_job(|flags| spawn_daemon_on_desktop(executable, flags, None))
+            } else {
+                Err(error)
+            }
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if IpcClient::connect(runtime).is_ok() {
+                return Ok(());
+            }
+            if let Some(code) = child.try_exit_code()? {
+                if code == STATUS_DLL_INIT_FAILED && target_desktop.is_some() && !retried_inherited
+                {
+                    tracing::warn!(
+                        exit_code = format_args!("{code:#010x}"),
+                        "daemon could not initialize on WinSta0\\Default; retrying with inherited desktop"
+                    );
+                    target_desktop = None;
+                    retried_inherited = true;
+                    break;
+                }
+                anyhow::bail!(
+                    "AgentDictate daemon exited during startup (exit code {code:#010x}); see its log"
+                );
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!("AgentDictate daemon did not become ready; see its log");
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        if let Some(code) = child.try_exit_code()? {
-            anyhow::bail!(
-                "AgentDictate daemon exited during startup (exit code {code}); see its log"
-            );
-        }
-        if Instant::now() >= deadline {
-            anyhow::bail!("AgentDictate daemon did not become ready; see its log");
-        }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 #[cfg(test)]
@@ -383,19 +502,44 @@ mod tests {
     #[test]
     fn wrong_desktop_flags_non_default_daemons_only() {
         assert_eq!(
-            wrong_desktop(Some("exebox-ABC123"), Some("Default")).as_deref(),
+            wrong_desktop(Some("exebox-ABC123")).as_deref(),
             Some("exebox-ABC123")
         );
-        assert_eq!(wrong_desktop(Some("Default"), Some("Default")), None);
-        assert_eq!(wrong_desktop(Some("default"), Some("Default")), None);
-        assert_eq!(wrong_desktop(None, Some("Default")), None);
+        assert_eq!(wrong_desktop(Some("Default")), None);
+        assert_eq!(wrong_desktop(Some("default")), None);
+        assert_eq!(wrong_desktop(None), None);
+    }
+    #[test]
+    fn desktop_marker_round_trips_pid_and_guards_foreign_cleanup() {
+        assert_eq!(
+            parse_daemon_desktop_marker("4242\tDefault"),
+            (Some(4242), Some("Default"))
+        );
+        assert_eq!(
+            parse_daemon_desktop_marker("exebox-123"),
+            (None, Some("exebox-123"))
+        );
+        assert_eq!(parse_daemon_desktop_marker("   "), (None, None));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = daemon_desktop_path(dir.path());
+        std::fs::write(&path, format_daemon_desktop_marker(200, "Default")).unwrap();
+        // Exiting old daemon (PID 100) must not delete the new daemon's (PID 200) marker.
+        clear_daemon_desktop_for_pid(dir.path(), 100);
+        assert!(path.exists());
+        // Owning daemon (PID 200) removes its own marker on exit.
+        clear_daemon_desktop_for_pid(dir.path(), 200);
+        assert!(!path.exists());
     }
     #[test]
     fn daemon_command_line_quotes_executable_and_service_flag() {
+        let wide = daemon_command_line_wide(Path::new(
+            r"C:\Program Files\AgentDictate\agentdictated.exe",
+        ));
+        assert_eq!(wide.last(), Some(&0));
+        let rendered = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
         assert_eq!(
-            daemon_command_line(Path::new(
-                r"C:\Program Files\AgentDictate\agentdictated.exe"
-            )),
+            rendered,
             r#""C:\Program Files\AgentDictate\agentdictated.exe" "--service""#
         );
     }

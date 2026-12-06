@@ -11,8 +11,9 @@
 use std::{cell::RefCell, sync::Arc};
 
 use agentdictate_core::{
-    BrainSource, CopilotEffort, CopilotMode, CopilotProvider, CopilotSettings, CopilotShortcuts,
-    LANGUAGES, McpTransport, ModelChoice, RewriteEngine, join_mcp_args, model_pace, split_mcp_args,
+    BrainSource, CopilotEffort, CopilotMode, CopilotProvider, CopilotSettings,
+    CopilotShortcutConfig, LANGUAGES, McpTransport, ModelChoice, RewriteEngine, join_mcp_args,
+    model_pace, split_mcp_args,
 };
 use gpui::{AppContext, Context, Entity, Window, prelude::*, px};
 use gpui_component::{
@@ -180,6 +181,7 @@ impl CopilotSettingsState {
         let mcp_url = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://\u{2026} or http://127.0.0.1:\u{2026}/mcp")
+                .masked(true)
                 .default_value(settings.mcp_brain.url.clone())
         });
         let mcp_token = cx.new(|cx| {
@@ -418,6 +420,27 @@ impl SettingsShell {
         let shortcut_toggle = read(&self.copilot.shortcut_toggle, cx);
         let shortcut_ask = read(&self.copilot.shortcut_ask, cx);
         let shortcut_catch_up = read(&self.copilot.shortcut_catch_up, cx);
+        if let Some(current) = self.copilot.settings.as_ref() {
+            let candidate_shortcuts = CopilotShortcutConfig {
+                assist: shortcut_assist
+                    .clone()
+                    .unwrap_or_else(|| current.shortcuts.assist.clone()),
+                toggle: shortcut_toggle
+                    .clone()
+                    .unwrap_or_else(|| current.shortcuts.toggle.clone()),
+                ask: shortcut_ask
+                    .clone()
+                    .unwrap_or_else(|| current.shortcuts.ask.clone()),
+                catch_up: shortcut_catch_up
+                    .clone()
+                    .unwrap_or_else(|| current.shortcuts.catch_up.clone()),
+            };
+            if let Err(error) = candidate_shortcuts.validate() {
+                self.copilot.feedback = Some(error);
+                cx.notify();
+                return;
+            }
+        }
         self.update_copilot(cx, |settings| {
             if let Some(cli) = leadlord_cli {
                 settings.leadlord_brain_cli = cli;
@@ -816,7 +839,16 @@ pub(super) fn section(
     });
 
     // The one choice that changes the copilot most, first and on its own.
-    let ask_keys = shortcut_text(&CopilotShortcuts::default().assist);
+    let ask_keys = shortcut_text(&settings.shortcuts.assist_labels());
+    let ask_mode_detail = if ask_keys.is_empty() {
+        "Answers only when you click Ask AI. Fastest, since nothing waits for them to stop talking."
+            .to_owned()
+    } else {
+        format!(
+            "Answers only when you press {ask_keys} or Ask AI. Fastest, \
+             since nothing waits for them to stop talking."
+        )
+    };
     let answer_mode = settings_section(
         "settings-group-copilot-mode",
         "Meeting Copilot",
@@ -848,10 +880,7 @@ pub(super) fn section(
             .child(answer_mode_card(
                 "copilot-settings-answer-mode-ask",
                 "When I ask",
-                format!(
-                    "Answers only when you press {ask_keys} or Ask AI. Fastest, \
-                     since nothing waits for them to stop talking."
-                ),
+                ask_mode_detail,
                 !settings.auto_answer,
                 false,
                 theme,

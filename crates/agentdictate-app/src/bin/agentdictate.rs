@@ -234,6 +234,7 @@ fn run() -> anyhow::Result<()> {
     };
     #[cfg(windows)]
     if args.as_slice() == ["restart"] {
+        let _log_guard = init_file_logging(&paths.logs, "agentdictate.log")?;
         let daemon = std::env::current_exe()?.with_file_name("agentdictated.exe");
         return agentdictate_app::restart_daemon_service(
             &paths.runtime,
@@ -251,9 +252,16 @@ fn run() -> anyhow::Result<()> {
             [command, flag, mode] if command == "start" && flag == "--mode" => {
                 ClientCommand::start_recording_in_mode(1, mode.parse().map_err(anyhow::Error::msg)?)
             }
-            _ => anyhow::bail!(
-                "Usage: agentdictate [start [--mode dictate|literal] | stop | cancel | status | restart | quit | login | copilot | --route <page>]"
-            ),
+            _ => {
+                #[cfg(windows)]
+                anyhow::bail!(
+                    "Usage: agentdictate [start [--mode dictate|literal] | stop | cancel | status | restart | quit | login | copilot | --route <page>]"
+                );
+                #[cfg(not(windows))]
+                anyhow::bail!(
+                    "Usage: agentdictate [start [--mode dictate|literal] | stop | cancel | status | quit | --route <page>]"
+                );
+            }
         };
         let (mut client, _) = IpcClient::connect(&paths.runtime)?;
         let response = client.send(command)?;

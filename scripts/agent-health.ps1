@@ -24,11 +24,26 @@ function Get-Percentile {
 
 Write-Output '=== AgentDictate Health ==='
 if (Test-Path -LiteralPath $installedCli) {
-    $statusJson = (& $installedCli status 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -eq 0 -and $statusJson.StartsWith('{')) {
+    $previousEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $statusJson = (& $installedCli status 2>&1 | Out-String).Trim()
+        $statusExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousEap
+    }
+    if ($statusExit -eq 0 -and $statusJson.StartsWith('{')) {
         $parsed = $statusJson | ConvertFrom-Json
         $desktopFile = Join-Path $dataRoot 'runtime\daemon-desktop.txt'
-        $desktop = if (Test-Path -LiteralPath $desktopFile) { (Get-Content -LiteralPath $desktopFile -Raw).Trim() } else { 'unknown' }
+        $desktop = 'unknown'
+        if (Test-Path -LiteralPath $desktopFile) {
+            $rawMarker = (Get-Content -LiteralPath $desktopFile -Raw).Trim()
+            if ($rawMarker -match "^\d+\t(.+)$") {
+                $desktop = $Matches[1].Trim()
+            } elseif ($rawMarker) {
+                $desktop = $rawMarker
+            }
+        }
         Write-Output ("Daemon:   running (desktop={0}, phase={1}, hotkey={2}, recoverable={3})" -f `
             $desktop, $parsed.snapshot.workflow.phase.phase, $parsed.snapshot.hotkey.state, $parsed.snapshot.recoverable_count)
     } else {

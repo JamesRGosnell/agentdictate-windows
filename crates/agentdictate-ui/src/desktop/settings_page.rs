@@ -703,19 +703,21 @@ fn recording_audio_section(
         false,
         theme,
     ))
-    .child(select_row(
-        "Microphone",
-        "Dedicated input device for dictation, or follow the Windows default",
-        if settings.input_device.is_empty() {
-            "System default"
-        } else {
-            &settings.input_device
-        },
-        "settings-input-microphone",
-        editor.map(|editor| editor.input_device.clone()),
-        false,
-        theme,
-    ))
+    .when(cfg!(windows), |section| {
+        section.child(select_row(
+            "Microphone",
+            "Dedicated input device for dictation, or follow the Windows default",
+            if settings.input_device.is_empty() {
+                "System default"
+            } else {
+                &settings.input_device
+            },
+            "settings-input-microphone",
+            editor.map(|editor| editor.input_device.clone()),
+            false,
+            theme,
+        ))
+    })
     .child(number_row(
         "Maximum recording",
         "Use 0 to disable the automatic stop",

@@ -12,18 +12,18 @@ use std::{
 
 use agentdictate_core::{BrainSource, CopilotSettings};
 use anyhow::{Context, bail};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 pub(super) const MAX_RESPONSE: u64 = 256 * 1024;
 pub(super) const PAGE_CHARS: usize = 4_000;
 pub(super) const MAX_EXCERPTS: usize = 2;
-/// Bounded revision-keyed cache of brain pages keyed by `(source, scope, id/path, revision)`.
+/// Bounded in-memory LRU cache of brain pages keyed by `(source, scope, id/path, revision)`.
 /// Because search always runs live and returns current revisions, a matching
-/// revision is guaranteed fresh while skipping redundant HTTP, CLI, or MCP page reads
-/// even across separate calls.
+/// revision is guaranteed fresh while skipping redundant HTTP, CLI, or MCP page
+/// reads without ever copying source content onto disk.
 const MAX_CACHED_PAGES: usize = 64;
-const BRAIN_PAGE_CACHE_FILE: &str = "brain-page-cache.json";
 
 /// One search match returned by a [`KnowledgeConnector`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +62,7 @@ pub(super) trait KnowledgeConnector: Sync {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PageCacheKey {
     source: BrainSource,
     scope: String,
@@ -70,97 +70,56 @@ struct PageCacheKey {
     revision: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CachedPage {
     key: PageCacheKey,
     title: String,
     text: String,
 }
 
-struct BrainPageCache {
-    loaded: bool,
-    entries: Vec<CachedPage>,
-}
+static BRAIN_PAGE_CACHE: Mutex<Vec<CachedPage>> = Mutex::new(Vec::new());
 
-static BRAIN_PAGE_CACHE: Mutex<BrainPageCache> = Mutex::new(BrainPageCache {
-    loaded: false,
-    entries: Vec::new(),
-});
-
-fn brain_cache_path() -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
+/// Produces a collision-resistant, secret-free cache scope fingerprint from
+/// connector identity fields without storing raw tokens or URLs in keys.
+pub(super) fn hash_scope_parts(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
     }
-    crate::AppPaths::from_environment()
-        .ok()
-        .map(|paths| paths.cache.join(BRAIN_PAGE_CACHE_FILE))
-}
-
-fn load_cache_from(path: &std::path::Path) -> Vec<CachedPage> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<CachedPage> = serde_json::from_slice(&bytes).unwrap_or_default();
-    if entries.len() > MAX_CACHED_PAGES {
-        let drop_count = entries.len() - MAX_CACHED_PAGES;
-        entries.drain(0..drop_count);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
     }
-    entries
-}
-
-fn save_cache_to(path: &std::path::Path, entries: &[CachedPage]) {
-    let Ok(bytes) = serde_json::to_vec(entries) else {
-        return;
-    };
-    if let Err(error) = agentdictate_runtime::write_atomic(path, &bytes, 0o600) {
-        tracing::debug!(%error, "could not persist brain page cache");
-    }
-}
-
-fn ensure_cache_loaded(cache: &mut BrainPageCache) {
-    if cache.loaded {
-        return;
-    }
-    cache.loaded = true;
-    if let Some(path) = brain_cache_path() {
-        cache.entries = load_cache_from(&path);
-    }
+    hex
 }
 
 fn cached_page(key: &PageCacheKey) -> Option<(String, String)> {
     let mut cache = BRAIN_PAGE_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ensure_cache_loaded(&mut cache);
-    cache
-        .entries
-        .iter()
-        .find(|entry| &entry.key == key)
-        .map(|entry| (entry.title.clone(), entry.text.clone()))
+    let index = cache.iter().position(|entry| &entry.key == key)?;
+    let entry = cache.remove(index);
+    let hit = (entry.title.clone(), entry.text.clone());
+    cache.push(entry);
+    Some(hit)
 }
 
 fn remember_page(key: PageCacheKey, title: String, text: String) {
-    let snapshot = {
-        let mut cache = BRAIN_PAGE_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ensure_cache_loaded(&mut cache);
-        // Drop any older revision of the same page so stale revisions don't
-        // consume cache slots as pages evolve.
-        cache.entries.retain(|entry| {
-            !(entry.key.source == key.source
-                && entry.key.scope == key.scope
-                && entry.key.id == key.id)
-        });
-        if cache.entries.len() >= MAX_CACHED_PAGES {
-            cache.entries.remove(0);
-        }
-        cache.entries.push(CachedPage { key, title, text });
-        brain_cache_path().map(|path| (path, cache.entries.clone()))
-    };
-    if let Some((path, entries)) = snapshot {
-        save_cache_to(&path, &entries);
+    let mut cache = BRAIN_PAGE_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Drop any older revision of the same page so stale revisions don't
+    // consume cache slots as pages evolve.
+    cache.retain(|entry| {
+        !(entry.key.source == key.source && entry.key.scope == key.scope && entry.key.id == key.id)
+    });
+    if cache.len() >= MAX_CACHED_PAGES {
+        cache.remove(0);
     }
+    cache.push(CachedPage { key, title, text });
 }
 
 /// Shared HTTP client for Personal HQ reads so consecutive questions reuse the
@@ -354,7 +313,12 @@ impl KnowledgeConnector for PersonalHqConnector {
     }
 
     fn cache_scope(&self) -> Option<String> {
-        Some(format!("{}@{}", self.profile, self.origin.as_str()))
+        Some(hash_scope_parts(&[
+            "personal_hq",
+            &self.profile,
+            self.origin.as_str(),
+            &self.token,
+        ]))
     }
 
     fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<KnowledgeHit>> {
@@ -418,7 +382,7 @@ impl KnowledgeConnector for LeadlordConnector {
     }
 
     fn cache_scope(&self) -> Option<String> {
-        Some(self.entry.clone())
+        Some(hash_scope_parts(&["leadlord", &self.entry, &self.token]))
     }
 
     fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<KnowledgeHit>> {
@@ -865,25 +829,46 @@ mod tests {
     }
 
     #[test]
-    fn disk_page_cache_round_trips_and_tolerates_corrupt_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(BRAIN_PAGE_CACHE_FILE);
-        assert!(load_cache_from(&path).is_empty());
+    fn scope_fingerprints_hide_credentials_and_distinguish_tokens() {
+        let a = hash_scope_parts(&["leadlord", r"C:\leadlord\index.ts", "token-one"]);
+        let b = hash_scope_parts(&["leadlord", r"C:\leadlord\index.ts", "token-two"]);
+        assert_ne!(a, b);
+        assert!(!a.contains("token-one"));
+        assert!(!a.contains("leadlord"));
+    }
 
-        let entries = vec![CachedPage {
-            key: PageCacheKey {
-                source: BrainSource::Leadlord,
-                scope: r"C:\leadlord\hq-cli\index.ts".into(),
-                id: "pricing.md".into(),
-                revision: "12".into(),
-            },
-            title: "Pricing".into(),
-            text: "Standard plan: $2,500/mo".into(),
-        }];
-        save_cache_to(&path, &entries);
-        assert_eq!(load_cache_from(&path), entries);
-
-        std::fs::write(&path, "{broken json").unwrap();
-        assert!(load_cache_from(&path).is_empty());
+    #[test]
+    fn in_memory_cache_uses_lru_eviction() {
+        let scope = "test-lru-eviction-scope";
+        let hot = PageCacheKey {
+            source: BrainSource::Leadlord,
+            scope: scope.into(),
+            id: "hot.md".into(),
+            revision: "1".into(),
+        };
+        let cold = PageCacheKey {
+            source: BrainSource::Leadlord,
+            scope: scope.into(),
+            id: "cold.md".into(),
+            revision: "1".into(),
+        };
+        remember_page(hot.clone(), "Hot".into(), "Keep me".into());
+        remember_page(cold.clone(), "Cold".into(), "Evict me".into());
+        // Touch `hot` so `cold` becomes the least recently used entry.
+        assert!(cached_page(&hot).is_some());
+        for i in 0..(MAX_CACHED_PAGES - 1) {
+            remember_page(
+                PageCacheKey {
+                    source: BrainSource::Leadlord,
+                    scope: scope.into(),
+                    id: format!("filler-{i}.md"),
+                    revision: "1".into(),
+                },
+                "Filler".into(),
+                "x".into(),
+            );
+        }
+        assert!(cached_page(&cold).is_none());
+        assert!(cached_page(&hot).is_some());
     }
 }

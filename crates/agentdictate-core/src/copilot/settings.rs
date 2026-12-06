@@ -385,7 +385,7 @@ pub struct McpBrainSettings {
 }
 
 /// Splits a whitespace-delimited MCP argument string while honoring single and
-/// double quotes and preserving Windows path backslashes.
+/// double quotes and Windows `CommandLineToArgvW` backslash rules before quotes.
 #[must_use]
 pub fn split_mcp_args(raw: &str) -> Vec<String> {
     let mut args = Vec::new();
@@ -396,9 +396,23 @@ pub fn split_mcp_args(raw: &str) -> Vec<String> {
     while let Some(ch) = chars.next() {
         match quote {
             Some('"') => {
-                if ch == '\\' && chars.peek() == Some(&'"') {
-                    chars.next();
-                    current.push('"');
+                if ch == '\\' {
+                    let mut slashes = 1usize;
+                    while chars.peek() == Some(&'\\') {
+                        chars.next();
+                        slashes += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        current.extend(std::iter::repeat_n('\\', slashes / 2));
+                        if slashes % 2 == 1 {
+                            current.push('"');
+                        } else {
+                            quote = None;
+                        }
+                    } else {
+                        current.extend(std::iter::repeat_n('\\', slashes));
+                    }
                 } else if ch == '"' {
                     quote = None;
                 } else {
@@ -436,7 +450,7 @@ pub fn split_mcp_args(raw: &str) -> Vec<String> {
 }
 
 /// Formats MCP arguments for a single-line text field so [`split_mcp_args`]
-/// restores the original list.
+/// restores the original list, including Windows paths with trailing backslashes.
 #[must_use]
 pub fn join_mcp_args(args: &[String]) -> String {
     args.iter()
@@ -446,14 +460,237 @@ pub fn join_mcp_args(args: &[String]) -> String {
                     .chars()
                     .any(|ch| ch.is_whitespace() || ch == '"' || ch == '\'')
             {
-                let escaped = arg.replace('"', "\\\"");
-                format!("\"{escaped}\"")
+                let mut out = String::from("\"");
+                let mut slashes = 0usize;
+                for ch in arg.chars() {
+                    if ch == '\\' {
+                        slashes += 1;
+                        continue;
+                    }
+                    if ch == '"' {
+                        out.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
+                    } else {
+                        out.extend(std::iter::repeat_n('\\', slashes));
+                    }
+                    slashes = 0;
+                    out.push(ch);
+                }
+                out.extend(std::iter::repeat_n('\\', slashes * 2));
+                out.push('"');
+                out
             } else {
                 arg.clone()
             }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Key target of a parsed Meeting Copilot global shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CopilotShortcutKey {
+    Enter,
+    Backspace,
+    Space,
+    Tab,
+    Escape,
+    /// Whichever physical key types `\` on the active keyboard layout.
+    Backslash,
+    /// Function key `F1`..=`F12`.
+    Function(u8),
+    /// ASCII uppercase letter `b'A'`..=`b'Z'`.
+    Letter(u8),
+    /// ASCII digit `b'0'`..=`b'9'`.
+    Digit(u8),
+}
+
+impl CopilotShortcutKey {
+    #[must_use]
+    pub fn glyph(self) -> String {
+        match self {
+            Self::Enter => "\u{21b5}".to_owned(),
+            Self::Backspace => "\u{232b}".to_owned(),
+            Self::Space => "Space".to_owned(),
+            Self::Tab => "Tab".to_owned(),
+            Self::Escape => "Esc".to_owned(),
+            Self::Backslash => "\\".to_owned(),
+            Self::Function(n) => format!("F{n}"),
+            Self::Letter(b) | Self::Digit(b) => char::from(b).to_string(),
+        }
+    }
+}
+
+/// Modifier flags for a Meeting Copilot global shortcut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CopilotShortcutModifiers {
+    pub win: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl CopilotShortcutModifiers {
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.win || self.ctrl || self.alt || self.shift
+    }
+
+    #[must_use]
+    pub const fn is_shift_only(self) -> bool {
+        self.shift && !self.win && !self.ctrl && !self.alt
+    }
+
+    #[must_use]
+    pub const fn is_ctrl_only(self) -> bool {
+        self.ctrl && !self.win && !self.alt && !self.shift
+    }
+
+    #[must_use]
+    pub const fn is_alt_only(self) -> bool {
+        self.alt && !self.win && !self.ctrl && !self.shift
+    }
+}
+
+/// A validated modifier+key chord for a Meeting Copilot global shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ParsedCopilotChord {
+    pub modifiers: CopilotShortcutModifiers,
+    pub key: CopilotShortcutKey,
+}
+
+impl ParsedCopilotChord {
+    #[must_use]
+    pub fn labels(self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.modifiers.win {
+            out.push("Win".to_owned());
+        }
+        if self.modifiers.ctrl {
+            out.push("Ctrl".to_owned());
+        }
+        if self.modifiers.alt {
+            out.push("Alt".to_owned());
+        }
+        if self.modifiers.shift {
+            out.push("Shift".to_owned());
+        }
+        out.push(self.key.glyph());
+        out
+    }
+}
+
+/// Result of parsing a single user-configured Meeting Copilot shortcut string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParsedCopilotShortcut {
+    Default,
+    Disabled,
+    Custom(ParsedCopilotChord),
+}
+
+fn parse_copilot_shortcut_key(token: &str) -> Option<CopilotShortcutKey> {
+    match token.to_ascii_lowercase().as_str() {
+        "enter" | "return" => Some(CopilotShortcutKey::Enter),
+        "backspace" | "back" => Some(CopilotShortcutKey::Backspace),
+        "space" => Some(CopilotShortcutKey::Space),
+        "tab" => Some(CopilotShortcutKey::Tab),
+        "esc" | "escape" => Some(CopilotShortcutKey::Escape),
+        "\\" | "backslash" => Some(CopilotShortcutKey::Backslash),
+        other if other.starts_with('f') && other.len() <= 3 => {
+            let num: u8 = other[1..].parse().ok()?;
+            (1..=12)
+                .contains(&num)
+                .then_some(CopilotShortcutKey::Function(num))
+        }
+        single if single.len() == 1 => {
+            let byte = single.as_bytes()[0];
+            if byte.is_ascii_lowercase() {
+                Some(CopilotShortcutKey::Letter(byte.to_ascii_uppercase()))
+            } else if byte.is_ascii_digit() {
+                Some(CopilotShortcutKey::Digit(byte))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_reserved_system_chord(chord: ParsedCopilotChord) -> bool {
+    if chord.modifiers.is_ctrl_only() {
+        return matches!(
+            chord.key,
+            CopilotShortcutKey::Letter(b'C' | b'V' | b'X' | b'Z' | b'A' | b'S')
+                | CopilotShortcutKey::Tab
+                | CopilotShortcutKey::Escape
+        );
+    }
+    if chord.modifiers.is_alt_only() {
+        return matches!(
+            chord.key,
+            CopilotShortcutKey::Function(4) | CopilotShortcutKey::Tab | CopilotShortcutKey::Escape
+        );
+    }
+    false
+}
+
+/// Parses and validates a Meeting Copilot global shortcut override such as
+/// `"Ctrl+Alt+Enter"`, `""` (default), or `"off"` (disabled).
+pub fn parse_copilot_shortcut(raw: &str) -> Result<ParsedCopilotShortcut, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(ParsedCopilotShortcut::Default);
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "off" | "none" | "disabled"
+    ) {
+        return Ok(ParsedCopilotShortcut::Disabled);
+    }
+    let mut modifiers = CopilotShortcutModifiers::default();
+    let mut key_choice: Option<CopilotShortcutKey> = None;
+    for part in trimmed.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers.ctrl = true,
+            "alt" => modifiers.alt = true,
+            "shift" => modifiers.shift = true,
+            "win" | "meta" | "super" => modifiers.win = true,
+            _ => {
+                if key_choice.is_some() {
+                    return Err(format!(
+                        "Invalid shortcut '{trimmed}': specify only one main key."
+                    ));
+                }
+                let Some(parsed) = parse_copilot_shortcut_key(part) else {
+                    return Err(format!(
+                        "Invalid shortcut '{trimmed}': unknown key '{part}'."
+                    ));
+                };
+                key_choice = Some(parsed);
+            }
+        }
+    }
+    let Some(key) = key_choice else {
+        return Err(format!(
+            "Invalid shortcut '{trimmed}': include a main key (e.g. Ctrl+Alt+Enter)."
+        ));
+    };
+    if !modifiers.any() {
+        return Err(format!(
+            "Invalid shortcut '{trimmed}': include Ctrl, Alt, or Win."
+        ));
+    }
+    if modifiers.is_shift_only() {
+        return Err(format!(
+            "Invalid shortcut '{trimmed}': include Ctrl, Alt, or Win so normal typing is not intercepted."
+        ));
+    }
+    let chord = ParsedCopilotChord { modifiers, key };
+    if is_reserved_system_chord(chord) {
+        return Err(format!(
+            "Shortcut '{trimmed}' is reserved by Windows or standard editing; choose another."
+        ));
+    }
+    Ok(ParsedCopilotShortcut::Custom(chord))
 }
 
 /// Optional overrides for Meeting Copilot's global shortcuts.
@@ -468,6 +705,83 @@ pub struct CopilotShortcutConfig {
     pub toggle: String,
     pub ask: String,
     pub catch_up: String,
+}
+
+impl CopilotShortcutConfig {
+    const DEFAULT_ASSIST: ParsedCopilotChord = ParsedCopilotChord {
+        modifiers: CopilotShortcutModifiers {
+            win: false,
+            ctrl: true,
+            alt: false,
+            shift: false,
+        },
+        key: CopilotShortcutKey::Enter,
+    };
+    const DEFAULT_TOGGLE: ParsedCopilotChord = ParsedCopilotChord {
+        modifiers: CopilotShortcutModifiers {
+            win: false,
+            ctrl: true,
+            alt: false,
+            shift: false,
+        },
+        key: CopilotShortcutKey::Backslash,
+    };
+    const DEFAULT_ASK: ParsedCopilotChord = ParsedCopilotChord {
+        modifiers: CopilotShortcutModifiers {
+            win: false,
+            ctrl: true,
+            alt: false,
+            shift: true,
+        },
+        key: CopilotShortcutKey::Enter,
+    };
+    const DEFAULT_CATCH_UP: ParsedCopilotChord = ParsedCopilotChord {
+        modifiers: CopilotShortcutModifiers {
+            win: false,
+            ctrl: true,
+            alt: false,
+            shift: true,
+        },
+        key: CopilotShortcutKey::Backspace,
+    };
+
+    /// Validates all four shortcut overrides and rejects duplicate chords.
+    pub fn validate(&self) -> Result<(), String> {
+        let entries = [
+            ("Ask AI", &self.assist, Self::DEFAULT_ASSIST),
+            ("Hide / show", &self.toggle, Self::DEFAULT_TOGGLE),
+            ("Focus question box", &self.ask, Self::DEFAULT_ASK),
+            ("Catch up", &self.catch_up, Self::DEFAULT_CATCH_UP),
+        ];
+        let mut active: Vec<(&str, ParsedCopilotChord)> = Vec::new();
+        for (name, raw, default_chord) in entries {
+            let effective = match parse_copilot_shortcut(raw) {
+                Ok(ParsedCopilotShortcut::Default) => Some(default_chord),
+                Ok(ParsedCopilotShortcut::Disabled) => None,
+                Ok(ParsedCopilotShortcut::Custom(chord)) => Some(chord),
+                Err(reason) => return Err(format!("{name}: {reason}")),
+            };
+            if let Some(chord) = effective {
+                if let Some((earlier, _)) = active.iter().find(|(_, existing)| *existing == chord) {
+                    return Err(format!(
+                        "{name} and {earlier} cannot use the same shortcut."
+                    ));
+                }
+                active.push((name, chord));
+            }
+        }
+        Ok(())
+    }
+
+    /// Keycap labels for the configured Ask AI shortcut (empty when disabled).
+    #[must_use]
+    pub fn assist_labels(&self) -> Vec<String> {
+        match parse_copilot_shortcut(&self.assist) {
+            Ok(ParsedCopilotShortcut::Disabled) => Vec::new(),
+            Ok(ParsedCopilotShortcut::Custom(chord)) => chord.labels(),
+            Ok(ParsedCopilotShortcut::Default) | Err(_) => Self::DEFAULT_ASSIST.labels(),
+        }
+    }
 }
 
 /// Persisted preferences; brain credentials remain owned by HQ.
@@ -631,6 +945,12 @@ impl CopilotSettings {
         if !copy.mcp_brain.bearer_token.is_empty() {
             copy.mcp_brain.bearer_token = "<set>".into();
         }
+        if !copy.mcp_brain.url.is_empty() {
+            copy.mcp_brain.url = "<set>".into();
+        }
+        if !copy.mcp_brain.args.is_empty() {
+            copy.mcp_brain.args = vec!["<set>".into()];
+        }
         for value in copy.mcp_brain.env.values_mut() {
             if !value.is_empty() {
                 *value = "<set>".into();
@@ -782,6 +1102,7 @@ mod tests {
         assert_eq!(round_trip, mcp);
 
         let redacted = mcp.redacted();
+        assert_eq!(redacted.mcp_brain.url, "<set>");
         assert_eq!(redacted.mcp_brain.bearer_token, "<set>");
         assert_eq!(
             redacted.mcp_brain.env.get("API_KEY").map(String::as_str),
@@ -798,6 +1119,7 @@ mod tests {
         let args = vec![
             "-y".to_owned(),
             r"C:\Program Files\My Server\index.js".to_owned(),
+            r"C:\Program Files\My App\".to_owned(),
             "--label".to_owned(),
             r#"sales "q4""#.to_owned(),
         ];
@@ -808,5 +1130,69 @@ mod tests {
             vec!["--flag", "value with spaces", "plain"]
         );
         assert!(split_mcp_args("   ").is_empty());
+    }
+
+    #[test]
+    fn copilot_shortcut_parser_rejects_unsafe_and_duplicate_chords() {
+        assert_eq!(
+            parse_copilot_shortcut("").unwrap(),
+            ParsedCopilotShortcut::Default
+        );
+        assert_eq!(
+            parse_copilot_shortcut("off").unwrap(),
+            ParsedCopilotShortcut::Disabled
+        );
+        let custom = match parse_copilot_shortcut("Ctrl+Win+Alt+Enter").unwrap() {
+            ParsedCopilotShortcut::Custom(chord) => chord,
+            other => panic!("unexpected parse result: {other:?}"),
+        };
+        assert_eq!(custom.labels(), vec!["Win", "Ctrl", "Alt", "\u{21b5}"]);
+
+        // Shift-only and reserved Windows/editing shortcuts must be rejected.
+        for bad in [
+            "Enter",
+            "Shift+A",
+            "Shift+Enter",
+            "Shift+Tab",
+            "Shift+Space",
+            "Ctrl+C",
+            "Ctrl+V",
+            "Ctrl+X",
+            "Ctrl+Z",
+            "Ctrl+A",
+            "Ctrl+S",
+            "Ctrl+Tab",
+            "Ctrl+Esc",
+            "Alt+F4",
+            "Alt+Tab",
+            "Ctrl+UnknownKey",
+        ] {
+            assert!(
+                parse_copilot_shortcut(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+
+        // Duplicate effective chords across actions must be rejected on save.
+        let dup = CopilotShortcutConfig {
+            assist: "Ctrl+Alt+K".into(),
+            toggle: "Ctrl+Alt+K".into(),
+            ..CopilotShortcutConfig::default()
+        };
+        assert!(dup.validate().is_err());
+
+        let dup_with_default = CopilotShortcutConfig {
+            toggle: "Ctrl+Enter".into(),
+            ..CopilotShortcutConfig::default()
+        };
+        assert!(dup_with_default.validate().is_err());
+
+        let disabled = CopilotShortcutConfig {
+            assist: "off".into(),
+            toggle: "Ctrl+Enter".into(),
+            ..CopilotShortcutConfig::default()
+        };
+        assert!(disabled.validate().is_ok());
+        assert!(disabled.assist_labels().is_empty());
     }
 }

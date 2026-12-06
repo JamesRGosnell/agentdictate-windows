@@ -2,7 +2,10 @@
 
 use std::sync::mpsc;
 
-use agentdictate_core::{CopilotShortcutConfig, CopilotShortcuts};
+use agentdictate_core::{
+    CopilotShortcutConfig, CopilotShortcutKey, CopilotShortcutModifiers, CopilotShortcuts,
+    ParsedCopilotShortcut, parse_copilot_shortcut,
+};
 use windows_sys::Win32::{
     System::Threading::GetCurrentThreadId,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
@@ -111,115 +114,76 @@ fn resolve(
 }
 
 /// Parsed user override for one global copilot shortcut.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ShortcutOverride {
     Default,
     Disabled,
     Custom {
         modifiers: HOT_KEY_MODIFIERS,
         key: Key,
-        glyph: &'static str,
+        glyph: String,
     },
 }
 
-fn parse_shortcut_key(token: &str) -> Option<(Key, &'static str)> {
-    match token.to_ascii_lowercase().as_str() {
-        "enter" | "return" => Some((Key::Fixed(VK_RETURN), "\u{21b5}")),
-        "backspace" | "back" => Some((Key::Fixed(VK_BACK), "\u{232b}")),
-        "space" => Some((Key::Fixed(VK_SPACE), "Space")),
-        "tab" => Some((Key::Fixed(VK_TAB), "Tab")),
-        "esc" | "escape" => Some((Key::Fixed(VK_ESCAPE), "Esc")),
-        "\\" | "backslash" => Some((Key::Backslash, "\\")),
-        "f1" => Some((Key::Fixed(VK_F1), "F1")),
-        "f2" => Some((Key::Fixed(VK_F2), "F2")),
-        "f3" => Some((Key::Fixed(VK_F3), "F3")),
-        "f4" => Some((Key::Fixed(VK_F4), "F4")),
-        "f5" => Some((Key::Fixed(VK_F5), "F5")),
-        "f6" => Some((Key::Fixed(VK_F6), "F6")),
-        "f7" => Some((Key::Fixed(VK_F7), "F7")),
-        "f8" => Some((Key::Fixed(VK_F8), "F8")),
-        "f9" => Some((Key::Fixed(VK_F9), "F9")),
-        "f10" => Some((Key::Fixed(VK_F10), "F10")),
-        "f11" => Some((Key::Fixed(VK_F11), "F11")),
-        "f12" => Some((Key::Fixed(VK_F12), "F12")),
-        letter if letter.len() == 1 => {
-            let byte = letter.as_bytes()[0];
-            if byte.is_ascii_lowercase() {
-                const LETTERS: [&str; 26] = [
-                    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
-                    "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
-                ];
-                let idx = (byte - b'a') as usize;
-                Some((Key::Fixed(u16::from(b'A') + idx as u16), LETTERS[idx]))
-            } else if byte.is_ascii_digit() {
-                const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
-                let idx = (byte - b'0') as usize;
-                Some((Key::Fixed(u16::from(b'0') + idx as u16), DIGITS[idx]))
-            } else {
-                None
-            }
-        }
-        _ => None,
+fn win32_modifiers(mods: CopilotShortcutModifiers) -> HOT_KEY_MODIFIERS {
+    let mut flags: HOT_KEY_MODIFIERS = 0;
+    if mods.win {
+        flags |= MOD_WIN;
+    }
+    if mods.ctrl {
+        flags |= MOD_CONTROL;
+    }
+    if mods.alt {
+        flags |= MOD_ALT;
+    }
+    if mods.shift {
+        flags |= MOD_SHIFT;
+    }
+    flags
+}
+
+fn win32_key(key: CopilotShortcutKey) -> Key {
+    match key {
+        CopilotShortcutKey::Enter => Key::Fixed(VK_RETURN),
+        CopilotShortcutKey::Backspace => Key::Fixed(VK_BACK),
+        CopilotShortcutKey::Space => Key::Fixed(VK_SPACE),
+        CopilotShortcutKey::Tab => Key::Fixed(VK_TAB),
+        CopilotShortcutKey::Escape => Key::Fixed(VK_ESCAPE),
+        CopilotShortcutKey::Backslash => Key::Backslash,
+        CopilotShortcutKey::Function(n) => Key::Fixed(VK_F1 + u16::from(n - 1)),
+        CopilotShortcutKey::Letter(b) | CopilotShortcutKey::Digit(b) => Key::Fixed(u16::from(b)),
     }
 }
 
 /// Parses a configured copilot shortcut such as `"Ctrl+Alt+Enter"` or `"off"`.
-/// Blank strings keep the built-in default; unrecognized strings also fall back
-/// to default after logging a warning so a typo never leaves the user stuck.
+/// Blank strings keep the built-in default; invalid or unsafe strings also fall
+/// back to default after logging a warning so a manual JSON edit never leaves
+/// the user stuck or breaks typing/system shortcuts.
 fn parse_shortcut_override(raw: &str) -> ShortcutOverride {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return ShortcutOverride::Default;
-    }
-    if matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "off" | "none" | "disabled"
-    ) {
-        return ShortcutOverride::Disabled;
-    }
-    let mut modifiers: HOT_KEY_MODIFIERS = 0;
-    let mut key_choice: Option<(Key, &'static str)> = None;
-    for part in trimmed.split('+').map(str::trim).filter(|p| !p.is_empty()) {
-        match part.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => modifiers |= MOD_CONTROL,
-            "alt" => modifiers |= MOD_ALT,
-            "shift" => modifiers |= MOD_SHIFT,
-            "win" | "meta" | "super" => modifiers |= MOD_WIN,
-            _ => {
-                if key_choice.is_some() {
-                    tracing::warn!(shortcut = %trimmed, "invalid copilot shortcut; using default");
-                    return ShortcutOverride::Default;
-                }
-                let Some(parsed) = parse_shortcut_key(part) else {
-                    tracing::warn!(shortcut = %trimmed, "unknown copilot shortcut key; using default");
-                    return ShortcutOverride::Default;
-                };
-                key_choice = Some(parsed);
-            }
-        }
-    }
-    match key_choice {
-        Some((key, glyph)) if modifiers != 0 => ShortcutOverride::Custom {
-            modifiers,
-            key,
-            glyph,
+    match parse_copilot_shortcut(raw) {
+        Ok(ParsedCopilotShortcut::Default) => ShortcutOverride::Default,
+        Ok(ParsedCopilotShortcut::Disabled) => ShortcutOverride::Disabled,
+        Ok(ParsedCopilotShortcut::Custom(chord)) => ShortcutOverride::Custom {
+            modifiers: win32_modifiers(chord.modifiers),
+            key: win32_key(chord.key),
+            glyph: chord.key.glyph(),
         },
-        _ => {
-            tracing::warn!(shortcut = %trimmed, "copilot shortcut needs a modifier and key; using default");
+        Err(reason) => {
+            tracing::warn!(shortcut = %raw.trim(), %reason, "using default copilot shortcut");
             ShortcutOverride::Default
         }
     }
 }
 
-/// Labels for the shortcut actually registered: its modifiers, which can
-/// include Shift for the backslash key on Canadian French or Alt after a
-/// conflict, and the key's glyph.
+/// Labels for the shortcut actually registered: its modifiers (Win, Ctrl, Alt,
+/// Shift — including Shift for `\` on Canadian French or Alt after a conflict)
+/// and the key's glyph.
 fn key_labels(modifiers: HOT_KEY_MODIFIERS, glyph: &str) -> Vec<String> {
     [
+        (MOD_WIN, "Win"),
         (MOD_CONTROL, "Ctrl"),
         (MOD_ALT, "Alt"),
         (MOD_SHIFT, "Shift"),
-        (MOD_WIN, "Win"),
     ]
     .iter()
     .filter(|(flag, _)| modifiers & flag != 0)
@@ -271,8 +235,8 @@ pub(crate) fn start(
                 catch_up: Vec::new(),
             };
             let mut layout = foreground_layout();
-            // The show/hide modifiers in use when bound to `\`, re-registered on layout changes.
-            let mut toggle_modifiers = None;
+            // Any action bound to `\`, re-registered when the keyboard layout changes.
+            let mut backslash_bindings: Vec<(i32, HOT_KEY_MODIFIERS)> = Vec::new();
             let specs = [
                 (1, parse_shortcut_override(&config.assist), &ASSIST[..]),
                 (
@@ -289,17 +253,35 @@ pub(crate) fn start(
             ];
             for (id, override_spec, defaults) in specs {
                 let mut record =
-                    |labels: Vec<String>, key: Key, modifiers: HOT_KEY_MODIFIERS| match id {
-                        1 => shortcuts.assist = labels,
-                        TOGGLE_ID => {
-                            shortcuts.toggle = labels;
-                            if key == Key::Backslash {
-                                toggle_modifiers = Some(modifiers);
-                            }
+                    |labels: Vec<String>, key: Key, modifiers: HOT_KEY_MODIFIERS| {
+                        if key == Key::Backslash {
+                            backslash_bindings.push((id, modifiers));
                         }
-                        CATCH_UP_ID => shortcuts.catch_up = labels,
-                        _ => shortcuts.ask = labels,
+                        match id {
+                            1 => shortcuts.assist = labels,
+                            TOGGLE_ID => shortcuts.toggle = labels,
+                            CATCH_UP_ID => shortcuts.catch_up = labels,
+                            _ => shortcuts.ask = labels,
+                        }
                     };
+                let mut try_defaults = || {
+                    for candidate in defaults {
+                        let resolved = resolve(candidate.modifiers, candidate.key, layout);
+                        if register(id, resolved) {
+                            let glyph = candidate.labels.last().copied().unwrap_or_default();
+                            record(
+                                key_labels(resolved.0, glyph),
+                                candidate.key,
+                                candidate.modifiers,
+                            );
+                            break;
+                        }
+                        tracing::warn!(
+                            id,
+                            "copilot shortcut is already in use; trying fallback"
+                        );
+                    }
+                };
                 match override_spec {
                     ShortcutOverride::Disabled => continue,
                     ShortcutOverride::Custom {
@@ -309,29 +291,16 @@ pub(crate) fn start(
                     } => {
                         let resolved = resolve(modifiers, key, layout);
                         if register(id, resolved) {
-                            record(key_labels(resolved.0, glyph), key, modifiers);
+                            record(key_labels(resolved.0, &glyph), key, modifiers);
                         } else {
-                            tracing::warn!(id, "configured copilot shortcut is already in use");
-                        }
-                    }
-                    ShortcutOverride::Default => {
-                        for candidate in defaults {
-                            let resolved = resolve(candidate.modifiers, candidate.key, layout);
-                            if register(id, resolved) {
-                                let glyph = candidate.labels.last().copied().unwrap_or_default();
-                                record(
-                                    key_labels(resolved.0, glyph),
-                                    candidate.key,
-                                    candidate.modifiers,
-                                );
-                                break;
-                            }
                             tracing::warn!(
                                 id,
-                                "copilot shortcut is already in use; trying fallback"
+                                "configured copilot shortcut is already in use; trying built-in defaults"
                             );
+                            try_defaults();
                         }
                     }
+                    ShortcutOverride::Default => try_defaults(),
                 }
             }
             let _ = ready.send((GetCurrentThreadId(), shortcuts));
@@ -350,23 +319,27 @@ pub(crate) fn start(
                         if current == layout || current.is_null() {
                             continue;
                         }
-                        let Some(modifiers) = toggle_modifiers else {
-                            continue;
-                        };
-                        let before = resolve(modifiers, Key::Backslash, layout);
-                        let after = resolve(modifiers, Key::Backslash, current);
+                        let previous_layout = layout;
                         layout = current;
-                        if before == after {
-                            continue;
-                        }
-                        UnregisterHotKey(std::ptr::null_mut(), TOGGLE_ID);
-                        if register(TOGGLE_ID, after) {
-                            tracing::info!(
-                                key = after.1,
-                                "show/hide follows the new keyboard layout"
-                            );
-                        } else if !register(TOGGLE_ID, before) {
-                            tracing::warn!("show/hide shortcut could not be re-registered");
+                        for &(id, modifiers) in &backslash_bindings {
+                            let before = resolve(modifiers, Key::Backslash, previous_layout);
+                            let after = resolve(modifiers, Key::Backslash, current);
+                            if before == after {
+                                continue;
+                            }
+                            UnregisterHotKey(std::ptr::null_mut(), id);
+                            if register(id, after) {
+                                tracing::info!(
+                                    id,
+                                    key = after.1,
+                                    "backslash shortcut follows the new keyboard layout"
+                                );
+                            } else if !register(id, before) {
+                                tracing::warn!(
+                                    id,
+                                    "backslash shortcut could not be re-registered"
+                                );
+                            }
                         }
                     }
                     _ => {}
@@ -400,6 +373,7 @@ mod tests {
             key_labels(MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, "\u{21b5}"),
             ["Ctrl", "Alt", "\u{21b5}"]
         );
+        assert_eq!(key_labels(MOD_WIN | MOD_CONTROL, "K"), ["Win", "Ctrl", "K"]);
     }
 
     #[test]
@@ -424,7 +398,7 @@ mod tests {
             ShortcutOverride::Custom {
                 modifiers: MOD_CONTROL | MOD_ALT,
                 key: Key::Fixed(VK_RETURN),
-                glyph: "\u{21b5}",
+                glyph: "\u{21b5}".to_owned(),
             }
         );
         assert_eq!(
@@ -432,7 +406,7 @@ mod tests {
             ShortcutOverride::Custom {
                 modifiers: MOD_ALT,
                 key: Key::Fixed(VK_F9),
-                glyph: "F9",
+                glyph: "F9".to_owned(),
             }
         );
         assert_eq!(
@@ -440,11 +414,17 @@ mod tests {
             ShortcutOverride::Custom {
                 modifiers: MOD_CONTROL | MOD_SHIFT,
                 key: Key::Backslash,
-                glyph: "\\",
+                glyph: "\\".to_owned(),
             }
         );
-        // Unmodified or invalid specs fall back safely to built-in defaults.
+        // Unmodified, Shift-only, reserved system, or invalid specs fall back safely.
         assert_eq!(parse_shortcut_override("Enter"), ShortcutOverride::Default);
+        assert_eq!(
+            parse_shortcut_override("Shift+A"),
+            ShortcutOverride::Default
+        );
+        assert_eq!(parse_shortcut_override("Ctrl+C"), ShortcutOverride::Default);
+        assert_eq!(parse_shortcut_override("Alt+F4"), ShortcutOverride::Default);
         assert_eq!(
             parse_shortcut_override("Ctrl+UnknownKey"),
             ShortcutOverride::Default

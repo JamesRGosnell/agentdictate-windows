@@ -184,7 +184,9 @@ impl CopilotWindow {
                             .font_weight(FontWeight::MEDIUM)
                             .child("Ask AI"),
                     )
-                    .child(keycaps(&shortcuts.assist))
+                    .when(!shortcuts.assist.is_empty(), |button| {
+                        button.child(keycaps(&shortcuts.assist))
+                    })
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.act(CopilotAction::Assist);
                         cx.notify();
@@ -198,7 +200,9 @@ impl CopilotWindow {
                             .text_color(color(MUTED))
                             .child("Hide"),
                     )
-                    .child(keycaps(&shortcuts.toggle))
+                    .when(!shortcuts.toggle.is_empty(), |button| {
+                        button.child(keycaps(&shortcuts.toggle))
+                    })
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.set_visible(false, cx);
                         cx.notify();
@@ -487,7 +491,9 @@ impl CopilotWindow {
                             .child(
                                 bar_button("copilot-more")
                                     .h(px(26.))
-                                    .child(keycaps(&self.model.shortcuts.assist))
+                                    .when(!self.model.shortcuts.assist.is_empty(), |button| {
+                                        button.child(keycaps(&self.model.shortcuts.assist))
+                                    })
                                     .child(icon("chevron-down", 13., MUTED))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.panel_open = true;

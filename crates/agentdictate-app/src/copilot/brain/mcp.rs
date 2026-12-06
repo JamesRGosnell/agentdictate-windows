@@ -6,7 +6,9 @@
 //! JSON schemas are never placed in LLM prompts.
 
 use std::{
+    ffi::OsString,
     io::{BufRead, BufReader, Read, Write},
+    path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{Mutex, OnceLock, mpsc},
     time::{Duration, Instant},
@@ -16,17 +18,31 @@ use agentdictate_core::{BrainSource, McpBrainSettings, McpTransport};
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 
-use super::{KnowledgeConnector, KnowledgeHit, KnowledgePage, MAX_RESPONSE, decode};
+use super::{
+    KnowledgeConnector, KnowledgeHit, KnowledgePage, MAX_RESPONSE, decode, hash_scope_parts,
+};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MCP_STDIO_TIMEOUT: Duration = Duration::from_secs(6);
 const MCP_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const MCP_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const MCP_HTTP_TOTAL_TIMEOUT: Duration = Duration::from_secs(6);
+const MCP_HTTP_DELETE_TIMEOUT: Duration = Duration::from_millis(300);
 const MCP_SHUTDOWN_GRACE: Duration = Duration::from_millis(100);
+/// Environment variables stripped from stdio MCP children so personal/company
+/// HQ tokens never leak to third-party MCP servers unless explicitly configured.
+const STRIPPED_STDIO_ENV_VARS: [&str; 6] = [
+    "BWS_ACCESS_TOKEN",
+    "HQ_CONVEX_URL",
+    "LEADLORD_HQ_CONVEX_WRITE_SECRET",
+    "LEADLORD_HQ_CLI_ISOLATED_ENV",
+    "LEADLORD_BOTLORD_RUNNER_SECRET",
+    "LEADLORD_BOTLORD_WORK_ATTEMPT",
+];
 
 trait McpRpcClient: Send {
     fn call(&mut self, method: &str, params: Value) -> anyhow::Result<Value>;
     fn notify(&mut self, method: &str, params: Option<Value>) -> anyhow::Result<()>;
+    fn set_protocol_version(&mut self, _version: String) {}
 }
 
 pub(super) struct McpConnector {
@@ -46,19 +62,29 @@ impl McpConnector {
     }
 
     fn from_client(settings: McpBrainSettings, client: Box<dyn McpRpcClient>) -> Self {
-        let scope = match settings.transport {
-            McpTransport::Stdio => format!(
-                "stdio:{}:{}:{}",
-                settings.command.trim(),
-                settings.args.join("\0"),
-                settings.search_tool.trim(),
-            ),
-            McpTransport::Http => format!(
-                "http:{}:{}",
-                settings.url.trim(),
-                settings.search_tool.trim(),
-            ),
-        };
+        let mut scope_parts: Vec<&str> = vec![
+            "mcp",
+            match settings.transport {
+                McpTransport::Stdio => "stdio",
+                McpTransport::Http => "http",
+            },
+            settings.command.trim(),
+            settings.url.trim(),
+            settings.bearer_token.trim(),
+            settings.search_tool.trim(),
+            settings.search_query_arg.trim(),
+            settings.read_tool.trim(),
+            settings.read_id_arg.trim(),
+        ];
+        for arg in &settings.args {
+            scope_parts.push(arg.as_str());
+        }
+        scope_parts.push("--env--");
+        for (key, value) in &settings.env {
+            scope_parts.push(key.as_str());
+            scope_parts.push(value.as_str());
+        }
+        let scope = hash_scope_parts(&scope_parts);
         Self {
             settings,
             scope,
@@ -96,8 +122,16 @@ impl KnowledgeConnector for McpConnector {
                 "" => "query",
                 custom => custom,
             };
+            let effective_query = if query.trim().is_empty() {
+                "overview"
+            } else {
+                query
+            };
             let mut arguments = Map::new();
-            arguments.insert(query_arg.to_owned(), Value::String(query.to_owned()));
+            arguments.insert(
+                query_arg.to_owned(),
+                Value::String(effective_query.to_owned()),
+            );
             let result = self.call(
                 "tools/call",
                 json!({
@@ -117,10 +151,8 @@ impl KnowledgeConnector for McpConnector {
 
     fn read_page(&self, hit: &KnowledgeHit) -> anyhow::Result<KnowledgePage> {
         let read_tool = self.settings.read_tool.trim();
-        if !read_tool.is_empty() {
-            if hit.id.is_empty() {
-                bail!("MCP search result had no page identifier.");
-            }
+        let has_real_id = !hit.id.is_empty() && hit.id_kind != "synthetic";
+        if !read_tool.is_empty() && has_real_id {
             let id_arg = match self.settings.read_id_arg.trim() {
                 "" => hit.id_kind,
                 custom => custom,
@@ -149,6 +181,9 @@ impl KnowledgeConnector for McpConnector {
             });
         }
 
+        if !read_tool.is_empty() {
+            bail!("MCP search result had no page identifier.");
+        }
         if hit.id.is_empty() {
             bail!("MCP search result had no readable content or resource URI.");
         }
@@ -158,7 +193,7 @@ impl KnowledgeConnector for McpConnector {
 }
 
 fn initialize(client: &mut dyn McpRpcClient) -> anyhow::Result<()> {
-    let _ = client.call(
+    let result = client.call(
         "initialize",
         json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -169,6 +204,13 @@ fn initialize(client: &mut dyn McpRpcClient) -> anyhow::Result<()> {
             },
         }),
     )?;
+    let negotiated = result["protocolVersion"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(MCP_PROTOCOL_VERSION)
+        .to_owned();
+    client.set_protocol_version(negotiated);
     client.notify("notifications/initialized", None)?;
     Ok(())
 }
@@ -181,18 +223,58 @@ fn fallback_title(hit: &KnowledgeHit) -> String {
     }
 }
 
+/// Resolves bare commands like `npx` against `PATH` and `PATHEXT` on Windows
+/// so `.cmd`/`.bat` shims work through Rust's `Command` batch launcher.
+fn resolve_stdio_program(program: &str) -> OsString {
+    #[cfg(windows)]
+    {
+        let path = Path::new(program);
+        if path.extension().is_none() {
+            let pathext =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+            let exts: Vec<&str> = pathext
+                .split(';')
+                .map(str::trim)
+                .filter(|ext| !ext.is_empty())
+                .collect();
+            if path.components().count() > 1 {
+                for ext in &exts {
+                    let candidate = format!("{program}{ext}");
+                    if Path::new(&candidate).is_file() {
+                        return OsString::from(candidate);
+                    }
+                }
+            } else if let Some(path_env) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_env) {
+                    for ext in &exts {
+                        let candidate = dir.join(format!("{program}{ext}"));
+                        if candidate.is_file() {
+                            return candidate.into_os_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    OsString::from(program)
+}
+
 /// Builds the stdio child command for a configured MCP server.
 fn configured_stdio_command(settings: &McpBrainSettings) -> anyhow::Result<Command> {
     let program = settings.command.trim();
     if program.is_empty() {
         bail!("Configure the MCP server command in settings.");
     }
-    let mut command = Command::new(program);
+    let resolved = resolve_stdio_program(program);
+    let mut command = Command::new(resolved);
     command
         .args(&settings.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    for key in STRIPPED_STDIO_ENV_VARS {
+        command.env_remove(key);
+    }
     for (key, value) in &settings.env {
         if !key.trim().is_empty() {
             command.env(key.trim(), value);
@@ -206,8 +288,72 @@ fn configured_stdio_command(settings: &McpBrainSettings) -> anyhow::Result<Comma
     Ok(command)
 }
 
+/// Kill-on-close Windows Job Object so dropping a stdio MCP client terminates
+/// both the launcher (`cmd.exe`/`npx.cmd`) and any spawned grandchildren.
+#[cfg(windows)]
+struct ChildJobGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+// SAFETY: A Windows Job Object HANDLE has no thread affinity and is closed once on Drop.
+unsafe impl Send for ChildJobGuard {}
+
+#[cfg(windows)]
+impl ChildJobGuard {
+    fn attach(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+        };
+        // SAFETY: Creating an anonymous job object, configuring KILL_ON_JOB_CLOSE,
+        // and assigning a live child handle; any failure closes the job cleanly.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let configured = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if configured == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let assigned = AssignProcessToJobObject(job, child.as_raw_handle());
+            if assigned == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ChildJobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is owned by this guard and closed once.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 struct StdioClient {
     child: Child,
+    #[cfg(windows)]
+    job: Option<ChildJobGuard>,
     stdin: Option<ChildStdin>,
     stdout_rx: mpsc::Receiver<Result<String, String>>,
     next_id: u64,
@@ -218,6 +364,8 @@ impl StdioClient {
     fn spawn(settings: &McpBrainSettings, timeout: Duration) -> anyhow::Result<Self> {
         let mut command = configured_stdio_command(settings)?;
         let mut child = command.spawn().context("MCP server could not start.")?;
+        #[cfg(windows)]
+        let job = ChildJobGuard::attach(&child);
         let stdin = child
             .stdin
             .take()
@@ -240,6 +388,8 @@ impl StdioClient {
             .context("MCP stdio reader could not start.")?;
         Ok(Self {
             child,
+            #[cfg(windows)]
+            job,
             stdin: Some(stdin),
             stdout_rx: rx,
             next_id: 1,
@@ -327,6 +477,8 @@ impl Drop for StdioClient {
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             }
         }
+        #[cfg(windows)]
+        drop(self.job.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -390,7 +542,7 @@ fn mcp_http_client() -> anyhow::Result<reqwest::blocking::Client> {
             reqwest::blocking::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(MCP_HTTP_CONNECT_TIMEOUT)
-                .timeout(MCP_HTTP_TIMEOUT)
+                .timeout(MCP_HTTP_TOTAL_TIMEOUT)
                 .pool_idle_timeout(Duration::from_secs(60))
                 .build()
                 .map_err(|error| error.to_string())
@@ -420,7 +572,9 @@ struct HttpClient {
     url: reqwest::Url,
     bearer_token: String,
     session_id: Option<String>,
+    protocol_version: Option<String>,
     next_id: u64,
+    deadline: Instant,
 }
 
 impl HttpClient {
@@ -432,14 +586,22 @@ impl HttpClient {
             url,
             bearer_token: settings.bearer_token.trim().to_owned(),
             session_id: None,
+            protocol_version: None,
             next_id: 1,
+            deadline: Instant::now() + MCP_HTTP_TOTAL_TIMEOUT,
         })
     }
 
     fn post_json(&mut self, payload: &Value) -> anyhow::Result<reqwest::blocking::Response> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .context("MCP server timed out.")?;
         let mut request = self
             .client
             .post(self.url.clone())
+            .timeout(remaining)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(
                 reqwest::header::ACCEPT,
@@ -451,6 +613,9 @@ impl HttpClient {
         }
         if let Some(session_id) = &self.session_id {
             request = request.header("Mcp-Session-Id", session_id);
+        }
+        if let Some(version) = &self.protocol_version {
+            request = request.header("MCP-Protocol-Version", version);
         }
         let response = request.send().context("MCP server could not be reached.")?;
         if let Some(session_id) = response
@@ -466,6 +631,26 @@ impl HttpClient {
             bail!("MCP HTTP request failed ({}).", response.status());
         }
         Ok(response)
+    }
+}
+
+impl Drop for HttpClient {
+    fn drop(&mut self) {
+        let Some(session_id) = self.session_id.take() else {
+            return;
+        };
+        let mut request = self
+            .client
+            .delete(self.url.clone())
+            .timeout(MCP_HTTP_DELETE_TIMEOUT)
+            .header("Mcp-Session-Id", &session_id);
+        if !self.bearer_token.is_empty() {
+            request = request.bearer_auth(&self.bearer_token);
+        }
+        if let Some(version) = &self.protocol_version {
+            request = request.header("MCP-Protocol-Version", version);
+        }
+        let _ = request.send();
     }
 }
 
@@ -509,39 +694,61 @@ impl McpRpcClient for HttpClient {
         let _ = self.post_json(&payload)?;
         Ok(())
     }
+
+    fn set_protocol_version(&mut self, version: String) {
+        self.protocol_version = Some(version);
+    }
 }
 
+/// Incrementally parses an SSE stream event-by-event and returns as soon as
+/// the matching JSON-RPC response arrives, without waiting for EOF on keep-alive streams.
 fn parse_sse_rpc_response(
     reader: impl Read,
     expected_id: u64,
     method: &str,
 ) -> anyhow::Result<Value> {
-    let mut bytes = Vec::new();
-    reader.take(MAX_RESPONSE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_RESPONSE {
-        bail!("MCP response exceeded its size limit.");
-    }
-    let body = std::str::from_utf8(&bytes).context("MCP server returned non-UTF-8 SSE output.")?;
+    let mut reader = BufReader::new(reader);
+    let mut total_bytes = 0usize;
     let mut event_data = String::new();
-    for line in body.lines().chain(std::iter::once("")) {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            if !event_data.is_empty() {
-                let parsed: Value = serde_json::from_str(&event_data)
-                    .context("MCP server returned unreadable SSE JSON.")?;
-                if let Some(result) = extract_rpc_response(&parsed, expected_id, method)? {
-                    return Ok(result);
+    let max_bytes = MAX_RESPONSE as usize;
+    loop {
+        let remaining = max_bytes.saturating_sub(total_bytes);
+        match read_bounded_line(&mut reader, remaining)? {
+            Some(Ok(line)) => {
+                total_bytes = total_bytes.saturating_add(line.len() + 1);
+                if total_bytes > max_bytes {
+                    bail!("MCP response exceeded its size limit.");
                 }
-                event_data.clear();
+                if line.is_empty() {
+                    if !event_data.is_empty() {
+                        let parsed: Value = serde_json::from_str(&event_data)
+                            .context("MCP server returned unreadable SSE JSON.")?;
+                        if let Some(result) = extract_rpc_response(&parsed, expected_id, method)? {
+                            return Ok(result);
+                        }
+                        event_data.clear();
+                    }
+                    continue;
+                }
+                if let Some(data) = line.strip_prefix("data:") {
+                    let data = data.strip_prefix(' ').unwrap_or(data);
+                    if !event_data.is_empty() {
+                        event_data.push('\n');
+                    }
+                    event_data.push_str(data);
+                }
             }
-            continue;
-        }
-        if let Some(data) = line.strip_prefix("data:") {
-            let data = data.strip_prefix(' ').unwrap_or(data);
-            if !event_data.is_empty() {
-                event_data.push('\n');
+            Some(Err(message)) => bail!("{message}"),
+            None => {
+                if !event_data.is_empty() {
+                    let parsed: Value = serde_json::from_str(&event_data)
+                        .context("MCP server returned unreadable SSE JSON.")?;
+                    if let Some(result) = extract_rpc_response(&parsed, expected_id, method)? {
+                        return Ok(result);
+                    }
+                }
+                break;
             }
-            event_data.push_str(data);
         }
     }
     bail!("MCP server SSE stream ended without a matching response.")
@@ -617,7 +824,7 @@ fn parse_search_tool_result(
 
     // 2. Inspect content blocks: JSON-encoded hit arrays, embedded resources, or plain text.
     let mut hits = Vec::new();
-    for (index, block) in content.iter().enumerate() {
+    for block in content {
         if hits.len() >= limit {
             break;
         }
@@ -662,8 +869,8 @@ fn parse_search_tool_result(
                     continue;
                 }
                 hits.push(KnowledgeHit {
-                    id: format!("result-{index}"),
-                    id_kind: "id",
+                    id: String::new(),
+                    id_kind: "synthetic",
                     title: Some(tool_name.to_owned()),
                     revision: None,
                     inline_text: Some(trimmed.to_owned()),
@@ -871,8 +1078,10 @@ fn hit_from_json_value(item: &Value) -> Option<KnowledgeHit> {
     })
 }
 
+/// Extracts only strong revision validators (`revision` or `etag`) so mutable
+/// metadata fields like `version` never cause stale cache hits.
 fn extract_revision(value: &Value) -> Option<String> {
-    for key in ["revision", "version", "etag", "updatedAt", "updated_at"] {
+    for key in ["revision", "etag"] {
         if let Some(field) = value.get(key).filter(|field| !field.is_null()) {
             return Some(match field.as_str() {
                 Some(text) => text.to_owned(),
@@ -955,16 +1164,17 @@ fn rank_resources(resources: &[Value], query: &str, limit: usize) -> Vec<Knowled
 }
 
 fn field_words(text: &str) -> Vec<String> {
-    text.split(|ch: char| !ch.is_ascii_alphanumeric())
+    text.split(|ch: char| !ch.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .map(str::to_ascii_lowercase)
+        .map(str::to_lowercase)
         .collect()
 }
 
 fn words_match(words: &[String], token: &str) -> bool {
+    let prefix_ok = token.chars().count() >= 3;
     words
         .iter()
-        .any(|word| word == token || (token.len() >= 3 && word.starts_with(token)))
+        .any(|word| word == token || (prefix_ok && word.starts_with(token)))
 }
 
 fn query_tokens(query: &str) -> Vec<String> {
@@ -975,9 +1185,12 @@ fn query_tokens(query: &str) -> Vec<String> {
         "were", "what", "when", "where", "which", "who", "will", "with", "would", "you", "your",
     ];
     let mut tokens = Vec::new();
-    for raw in query.split(|ch: char| !ch.is_ascii_alphanumeric()) {
-        let word = raw.to_ascii_lowercase();
-        if word.len() >= 2 && !STOP_WORDS.contains(&word.as_str()) && !tokens.contains(&word) {
+    for raw in query.split(|ch: char| !ch.is_alphanumeric()) {
+        let word = raw.to_lowercase();
+        if word.chars().count() >= 2
+            && !STOP_WORDS.contains(&word.as_str())
+            && !tokens.contains(&word)
+        {
             tokens.push(word);
         }
     }
@@ -1066,6 +1279,13 @@ mod tests {
             key == "KNOWLEDGE_API_KEY"
                 && value == Some(std::ffi::OsStr::new("synthetic-mcp-secret"))
         }));
+        for stripped in STRIPPED_STDIO_ENV_VARS {
+            assert!(
+                cmd.get_envs()
+                    .any(|(key, value)| key == stripped && value.is_none()),
+                "expected {stripped} to be stripped from MCP child env"
+            );
+        }
         assert!(
             !cmd.get_args()
                 .any(|arg| arg.to_string_lossy().contains("synthetic-mcp-secret"))
@@ -1114,6 +1334,69 @@ mod tests {
 
         let huge = vec![b'a'; MAX_RESPONSE as usize + 1];
         assert!(parse_sse_rpc_response(huge.as_slice(), 7, "resources/list").is_err());
+    }
+
+    #[test]
+    fn sse_response_parser_returns_immediately_without_waiting_for_stream_eof() {
+        struct HangingAfterPayload {
+            payload: Cursor<Vec<u8>>,
+            returned_payload: bool,
+        }
+        impl Read for HangingAfterPayload {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.returned_payload {
+                    let n = self.payload.read(buf)?;
+                    if n > 0 {
+                        return Ok(n);
+                    }
+                    self.returned_payload = true;
+                }
+                panic!("incremental SSE parser must not read past matching event boundary");
+            }
+        }
+        let stream = HangingAfterPayload {
+            payload: Cursor::new(
+                b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"ok\":true}}\n\n"
+                    .to_vec(),
+            ),
+            returned_payload: false,
+        };
+        let result = parse_sse_rpc_response(stream, 9, "tools/call").unwrap();
+        assert_eq!(result, json!({ "ok": true }));
+    }
+
+    #[test]
+    fn plain_text_search_hit_uses_inline_text_even_when_read_tool_is_configured() {
+        let (mock, calls) = MockRpcClient::new(vec![Ok(json!({
+            "content": [{ "type": "text", "text": "Direct answer excerpt without page id." }]
+        }))]);
+        let settings = McpBrainSettings {
+            transport: McpTransport::Stdio,
+            command: "mock-inline".into(),
+            search_tool: "search_kb".into(),
+            read_tool: "read_kb".into(),
+            ..McpBrainSettings::default()
+        };
+        let connector = McpConnector::from_client(settings, Box::new(mock));
+        let rendered = retrieve(&connector, "").unwrap();
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].1,
+            json!({ "name": "search_kb", "arguments": { "query": "overview" } })
+        );
+        assert!(rendered.contains("Direct answer excerpt without page id."));
+    }
+
+    #[test]
+    fn resource_ranking_supports_non_ascii_unicode_queries() {
+        let resources = vec![
+            json!({ "uri": "kb://roadmap", "name": "Roadmap", "description": "English milestones" }),
+            json!({ "uri": "kb://equipe", "name": "Équipe Produit", "description": "Tarifs et stratégie" }),
+        ];
+        let ranked = rank_resources(&resources, "Quelle est la stratégie de l'équipe ?", 2);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].id, "kb://equipe");
     }
 
     #[test]
@@ -1274,10 +1557,12 @@ mod tests {
         let count_for_server = Arc::clone(&request_count);
 
         let server = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 count_for_server.fetch_add(1, Ordering::Relaxed);
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
                 let mut headers = Vec::new();
                 let mut content_length = 0usize;
                 loop {
@@ -1300,6 +1585,19 @@ mod tests {
                         .any(|h| h.eq_ignore_ascii_case("authorization: bearer test-mcp-token")),
                     "missing bearer header: {headers:?}"
                 );
+                if request_line.starts_with("DELETE ") {
+                    assert!(
+                        headers
+                            .iter()
+                            .any(|h| h.eq_ignore_ascii_case("mcp-session-id: sess-42"))
+                    );
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                    continue;
+                }
                 let mut body = vec![0u8; content_length];
                 reader.read_exact(&mut body).unwrap();
                 let rpc: Value = serde_json::from_slice(&body).unwrap();
@@ -1330,6 +1628,11 @@ mod tests {
                                 .any(|h| h.eq_ignore_ascii_case("mcp-session-id: sess-42")),
                             "missing session header: {headers:?}"
                         );
+                        assert!(headers.iter().any(|h| {
+                            h.eq_ignore_ascii_case(&format!(
+                                "mcp-protocol-version: {MCP_PROTOCOL_VERSION}"
+                            ))
+                        }));
                         stream
                             .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             .unwrap();
@@ -1340,6 +1643,11 @@ mod tests {
                                 .iter()
                                 .any(|h| h.eq_ignore_ascii_case("mcp-session-id: sess-42"))
                         );
+                        assert!(headers.iter().any(|h| {
+                            h.eq_ignore_ascii_case(&format!(
+                                "mcp-protocol-version: {MCP_PROTOCOL_VERSION}"
+                            ))
+                        }));
                         let sse_payload = format!(
                             "event: message\ndata: {}\n\n",
                             json!({
@@ -1372,11 +1680,13 @@ mod tests {
             search_tool: "search_kb".into(),
             ..McpBrainSettings::default()
         };
-        let connector = McpConnector::connect(&settings).unwrap();
-        let rendered = retrieve(&connector, "starter pricing").unwrap();
+        let rendered = {
+            let connector = McpConnector::connect(&settings).unwrap();
+            retrieve(&connector, "starter pricing").unwrap()
+        };
         server.join().unwrap();
 
-        assert_eq!(request_count.load(Ordering::Relaxed), 3);
+        assert_eq!(request_count.load(Ordering::Relaxed), 4);
         assert!(rendered.contains("Selected brain: MCP server."));
         assert!(rendered.contains("HTTP MCP excerpt: Starter is $19/mo."));
     }

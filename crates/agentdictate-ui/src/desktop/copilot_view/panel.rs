@@ -724,12 +724,26 @@ impl CopilotWindow {
         };
         let detail = match &self.model.listen {
             ListenState::Unavailable(message) => message.clone(),
-            _ if !self.model.settings.auto_answer => format!(
-                "Answers come only when you ask. Press {shortcut} or Ask AI for help with what's on your screen and in the conversation."
-            ),
-            _ => format!(
-                "Questions they ask are answered automatically. Press {shortcut} anytime for help with what's on your screen and in the conversation."
-            ),
+            _ if !self.model.settings.auto_answer => {
+                if shortcut.is_empty() {
+                    "Answers come only when you ask. Click Ask AI for help with what's on your screen and in the conversation."
+                        .to_owned()
+                } else {
+                    format!(
+                        "Answers come only when you ask. Press {shortcut} or Ask AI for help with what's on your screen and in the conversation."
+                    )
+                }
+            }
+            _ => {
+                if shortcut.is_empty() {
+                    "Questions they ask are answered automatically. Click Ask AI anytime for help with what's on your screen and in the conversation."
+                        .to_owned()
+                } else {
+                    format!(
+                        "Questions they ask are answered automatically. Press {shortcut} anytime for help with what's on your screen and in the conversation."
+                    )
+                }
+            }
         };
         v_flex()
             .w_full()
@@ -834,7 +848,9 @@ impl CopilotWindow {
                             .text_size(px(13.5))
                             .child(Input::new(&self.ask).appearance(false).bordered(false)),
                     )
-                    .when(!typing, |row| row.child(keycaps(&self.model.shortcuts.ask)))
+                    .when(!typing && !self.model.shortcuts.ask.is_empty(), |row| {
+                        row.child(keycaps(&self.model.shortcuts.ask))
+                    })
                     .child(
                         div()
                             .debug_selector(|| "copilot-send".to_owned())

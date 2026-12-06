@@ -162,9 +162,14 @@ impl CopilotWindow {
                             .child(answer_mode(
                                 "copilot-answer-mode-ask",
                                 "When I ask",
-                                format!(
-                                    "Answers only when you press {ask_keys} or Ask AI. Fastest, since nothing waits for them to stop talking."
-                                ),
+                                if ask_keys.is_empty() {
+                                    "Answers only when you click Ask AI. Fastest, since nothing waits for them to stop talking."
+                                        .to_owned()
+                                } else {
+                                    format!(
+                                        "Answers only when you press {ask_keys} or Ask AI. Fastest, since nothing waits for them to stop talking."
+                                    )
+                                },
                                 false,
                                 cx,
                             )),
