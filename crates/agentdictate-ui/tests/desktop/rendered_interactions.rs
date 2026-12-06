@@ -2357,6 +2357,65 @@ fn company_knowledge_asks_for_leadlord_setup_only_when_chosen(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn company_knowledge_shows_mcp_fields_only_when_chosen(cx: &mut TestAppContext) {
+    let saved = copilot_store(agentdictate_core::CopilotSettings::default());
+    let mut harness = Harness::open_connected(cx, Arc::new(Mutex::new(Vec::new())));
+    harness.open_copilot_advanced();
+    harness.reveal("copilot-settings-brain-3");
+    assert!(!harness.has("copilot-settings-mcp-command"));
+    assert!(!harness.has("copilot-settings-mcp-url"));
+
+    harness.click("copilot-settings-brain-3");
+    assert_eq!(
+        saved.lock().unwrap().brain_source,
+        agentdictate_core::BrainSource::Mcp
+    );
+    harness.reveal("copilot-settings-mcp-command");
+    assert!(harness.has("copilot-settings-mcp-command"));
+    assert!(harness.has("copilot-settings-mcp-args"));
+    assert!(harness.has("copilot-settings-mcp-search-tool"));
+    assert!(harness.has("copilot-settings-mcp-read-tool"));
+    assert!(!harness.has("copilot-settings-mcp-url"));
+    assert!(!harness.has("copilot-settings-leadlord-cli"));
+
+    let control = harness.bounds("copilot-settings-mcp-command-control");
+    let position = point(control.left() + px(24.), control.center().y);
+    harness.cx.simulate_click(position, Modifiers::none());
+    harness.cx.simulate_input("npx");
+    harness.cx.run_until_parked();
+    harness.click("copilot-settings-save-mcp-command");
+    assert_eq!(saved.lock().unwrap().mcp_brain.command, "npx");
+
+    harness.reveal("copilot-settings-mcp-transport-1");
+    harness.click("copilot-settings-mcp-transport-1");
+    assert_eq!(
+        saved.lock().unwrap().mcp_brain.transport,
+        agentdictate_core::McpTransport::Http
+    );
+    harness.reveal("copilot-settings-mcp-url");
+    assert!(harness.has("copilot-settings-mcp-url"));
+    assert!(harness.has("copilot-settings-mcp-token"));
+
+    // A fresh window configured for HTTP transport omits Stdio-only inputs.
+    let http_settings = agentdictate_core::CopilotSettings {
+        brain_source: agentdictate_core::BrainSource::Mcp,
+        mcp_brain: agentdictate_core::McpBrainSettings {
+            transport: agentdictate_core::McpTransport::Http,
+            ..agentdictate_core::McpBrainSettings::default()
+        },
+        ..agentdictate_core::CopilotSettings::default()
+    };
+    let _saved_http = copilot_store(http_settings);
+    let mut http_harness = Harness::open_connected(cx, Arc::new(Mutex::new(Vec::new())));
+    http_harness.open_copilot_advanced();
+    http_harness.reveal("copilot-settings-mcp-url");
+    assert!(http_harness.has("copilot-settings-mcp-url"));
+    assert!(http_harness.has("copilot-settings-mcp-token"));
+    assert!(!http_harness.has("copilot-settings-mcp-command"));
+    assert!(!http_harness.has("copilot-settings-mcp-args"));
+}
+
+#[gpui::test]
 fn api_keys_are_kept_whichever_engine_answers(cx: &mut TestAppContext) {
     let saved = copilot_store(agentdictate_core::CopilotSettings::default());
     let mut harness = Harness::open_connected(cx, Arc::new(Mutex::new(Vec::new())));

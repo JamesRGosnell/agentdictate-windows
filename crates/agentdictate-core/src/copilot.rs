@@ -597,10 +597,11 @@ pub enum BrainSource {
     None,
     PersonalHq,
     Leadlord,
+    Mcp,
 }
 
 impl BrainSource {
-    pub const ALL: [Self; 3] = [Self::None, Self::PersonalHq, Self::Leadlord];
+    pub const ALL: [Self; 4] = [Self::None, Self::PersonalHq, Self::Leadlord, Self::Mcp];
 
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -608,8 +609,133 @@ impl BrainSource {
             Self::None => "None",
             Self::PersonalHq => "Personal HQ",
             Self::Leadlord => "Leadlord",
+            Self::Mcp => "MCP server",
         }
     }
+}
+
+/// How AgentDictate talks to a Model Context Protocol (MCP) knowledge server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransport {
+    /// Local command speaking newline-delimited JSON-RPC 2.0 on stdin/stdout.
+    #[default]
+    Stdio,
+    /// HTTPS or loopback Streamable HTTP endpoint accepting JSON-RPC 2.0 POSTs.
+    Http,
+}
+
+impl McpTransport {
+    pub const ALL: [Self; 2] = [Self::Stdio, Self::Http];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stdio => "Stdio",
+            Self::Http => "HTTP",
+        }
+    }
+}
+
+/// Configuration for a Model Context Protocol (MCP) knowledge connector.
+///
+/// The answer worker calls the MCP server directly from Rust with bounded
+/// excerpts; tool schemas and tool catalogs are never added to LLM prompts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpBrainSettings {
+    pub transport: McpTransport,
+    /// For `Stdio`: executable name or path (e.g. `node`, `npx`, `uvx`).
+    pub command: String,
+    /// For `Stdio`: arguments passed to `command`.
+    pub args: Vec<String>,
+    /// For `Stdio`: extra environment variables passed only to the child process.
+    pub env: BTreeMap<String, String>,
+    /// For `Http`: HTTPS or loopback HTTP Streamable HTTP MCP endpoint URL.
+    pub url: String,
+    /// For `Http`: optional bearer token sent in `Authorization: Bearer ...`.
+    pub bearer_token: String,
+    /// MCP tool name called to search knowledge; when empty, falls back to
+    /// `resources/list` and `resources/read`.
+    pub search_tool: String,
+    /// Argument name for the query string passed to `search_tool` (defaults to `"query"`).
+    pub search_query_arg: String,
+    /// Optional MCP tool name called to fetch full page text for each search hit.
+    pub read_tool: String,
+    /// Optional argument name for the hit identifier passed to `read_tool`.
+    pub read_id_arg: String,
+}
+
+/// Splits a whitespace-delimited MCP argument string while honoring single and
+/// double quotes and preserving Windows path backslashes.
+#[must_use]
+pub fn split_mcp_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('"') => {
+                if ch == '\\' && chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else if ch == '"' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if ch.is_whitespace() {
+                    if in_token {
+                        args.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if in_token {
+        args.push(current);
+    }
+    args
+}
+
+/// Formats MCP arguments for a single-line text field so [`split_mcp_args`]
+/// restores the original list.
+#[must_use]
+pub fn join_mcp_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch == '"' || ch == '\'')
+            {
+                let escaped = arg.replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Persisted preferences; brain credentials remain owned by HQ.
@@ -623,6 +749,9 @@ pub struct CopilotSettings {
     pub leadlord_brain_cli: String,
     /// Bitwarden machine-account access token, stored with the protected settings.
     pub leadlord_bws_access_token: String,
+    /// Generalized MCP knowledge connector settings, used when `brain_source` is `Mcp`.
+    #[serde(default)]
+    pub mcp_brain: McpBrainSettings,
     pub provider: CopilotProvider,
     /// Answer model per provider; missing entries use the provider default.
     pub answer_models: BTreeMap<CopilotProvider, String>,
@@ -686,6 +815,7 @@ impl Default for CopilotSettings {
             personal_hq_profile: "agentdictate".into(),
             leadlord_brain_cli: String::new(),
             leadlord_bws_access_token: String::new(),
+            mcp_brain: McpBrainSettings::default(),
             provider: CopilotProvider::default(),
             answer_models: BTreeMap::new(),
             fast_models: BTreeMap::new(),
@@ -761,6 +891,14 @@ impl CopilotSettings {
         let mut copy = self.clone();
         if !copy.leadlord_bws_access_token.is_empty() {
             copy.leadlord_bws_access_token = "<set>".into();
+        }
+        if !copy.mcp_brain.bearer_token.is_empty() {
+            copy.mcp_brain.bearer_token = "<set>".into();
+        }
+        for value in copy.mcp_brain.env.values_mut() {
+            if !value.is_empty() {
+                *value = "<set>".into();
+            }
         }
         if !copy.anthropic_api_key.is_empty() {
             copy.anthropic_api_key = "<set>".into();
@@ -3929,5 +4067,80 @@ mod tests {
         assert!(state.contains("Still uncovered: Their problem"));
         assert!(!state.contains("Why they're on the call"));
         assert!(call_state_context("", &[]).is_empty());
+    }
+
+    #[test]
+    fn legacy_brain_settings_deserialize_unchanged_and_mcp_secrets_are_redacted() {
+        let legacy: CopilotSettings = serde_json::from_str(
+            r#"{
+                "brain_source": "leadlord",
+                "personal_hq_profile": "agentdictate",
+                "leadlord_brain_cli": "C:\\leadlord\\packages\\hq-cli\\src\\index.ts",
+                "leadlord_bws_access_token": "bws-secret"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.brain_source, BrainSource::Leadlord);
+        assert_eq!(legacy.personal_hq_profile, "agentdictate");
+        assert_eq!(
+            legacy.leadlord_brain_cli,
+            r"C:\leadlord\packages\hq-cli\src\index.ts"
+        );
+        assert_eq!(legacy.leadlord_bws_access_token, "bws-secret");
+        assert_eq!(legacy.mcp_brain, McpBrainSettings::default());
+
+        let personal: CopilotSettings = serde_json::from_str(
+            r#"{"brain_source": "personal_hq", "personal_hq_profile": "my-hq"}"#,
+        )
+        .unwrap();
+        assert_eq!(personal.brain_source, BrainSource::PersonalHq);
+        assert_eq!(personal.personal_hq_profile, "my-hq");
+
+        let mut mcp = CopilotSettings {
+            brain_source: BrainSource::Mcp,
+            mcp_brain: McpBrainSettings {
+                transport: McpTransport::Http,
+                url: "https://mcp.example.com/mcp".into(),
+                bearer_token: "mcp-secret-token".into(),
+                search_tool: "knowledge_search".into(),
+                ..McpBrainSettings::default()
+            },
+            ..CopilotSettings::default()
+        };
+        mcp.mcp_brain
+            .env
+            .insert("API_KEY".into(), "env-secret".into());
+        mcp.mcp_brain.env.insert("EMPTY".into(), String::new());
+        let json = serde_json::to_string(&mcp).unwrap();
+        let round_trip: CopilotSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, mcp);
+
+        let redacted = mcp.redacted();
+        assert_eq!(redacted.mcp_brain.bearer_token, "<set>");
+        assert_eq!(
+            redacted.mcp_brain.env.get("API_KEY").map(String::as_str),
+            Some("<set>")
+        );
+        assert_eq!(
+            redacted.mcp_brain.env.get("EMPTY").map(String::as_str),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn mcp_args_split_and_join_preserve_quotes_and_windows_paths() {
+        let args = vec![
+            "-y".to_owned(),
+            r"C:\Program Files\My Server\index.js".to_owned(),
+            "--label".to_owned(),
+            r#"sales "q4""#.to_owned(),
+        ];
+        let joined = join_mcp_args(&args);
+        assert_eq!(split_mcp_args(&joined), args);
+        assert_eq!(
+            split_mcp_args("  --flag 'value with spaces'  plain "),
+            vec!["--flag", "value with spaces", "plain"]
+        );
+        assert!(split_mcp_args("   ").is_empty());
     }
 }

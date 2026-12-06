@@ -12,7 +12,7 @@ use std::{cell::RefCell, sync::Arc};
 
 use agentdictate_core::{
     BrainSource, CopilotEffort, CopilotMode, CopilotProvider, CopilotSettings, CopilotShortcuts,
-    LANGUAGES, ModelChoice, RewriteEngine, model_pace,
+    LANGUAGES, McpTransport, ModelChoice, RewriteEngine, join_mcp_args, model_pace, split_mcp_args,
 };
 use gpui::{AppContext, Context, Entity, Window, prelude::*, px};
 use gpui_component::{
@@ -94,6 +94,12 @@ pub(super) struct CopilotSettingsState {
     instructions: Option<Entity<InputState>>,
     leadlord_cli: Option<Entity<InputState>>,
     leadlord_token: Option<Entity<InputState>>,
+    mcp_command: Option<Entity<InputState>>,
+    mcp_args: Option<Entity<InputState>>,
+    mcp_url: Option<Entity<InputState>>,
+    mcp_token: Option<Entity<InputState>>,
+    mcp_search_tool: Option<Entity<InputState>>,
+    mcp_read_tool: Option<Entity<InputState>>,
     user_name: Option<Entity<InputState>>,
     calendar: Option<Entity<InputState>>,
     webhook: Option<Entity<InputState>>,
@@ -157,6 +163,37 @@ impl CopilotSettingsState {
                 .masked(true)
                 .default_value(settings.leadlord_bws_access_token.clone())
         });
+        let mcp_command = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. node, npx, uvx, or server path")
+                .default_value(settings.mcp_brain.command.clone())
+        });
+        let mcp_args = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. -y @org/mcp-knowledge")
+                .default_value(join_mcp_args(&settings.mcp_brain.args))
+        });
+        let mcp_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://\u{2026} or http://127.0.0.1:\u{2026}/mcp")
+                .default_value(settings.mcp_brain.url.clone())
+        });
+        let mcp_token = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional bearer token")
+                .masked(true)
+                .default_value(settings.mcp_brain.bearer_token.clone())
+        });
+        let mcp_search_tool = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional search tool (blank uses MCP resources)")
+                .default_value(settings.mcp_brain.search_tool.clone())
+        });
+        let mcp_read_tool = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional read tool for matched pages")
+                .default_value(settings.mcp_brain.read_tool.clone())
+        });
         let user_name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Your first name, as people say it")
@@ -186,6 +223,12 @@ impl CopilotSettingsState {
             instructions: Some(instructions),
             leadlord_cli: Some(leadlord_cli),
             leadlord_token: Some(leadlord_token),
+            mcp_command: Some(mcp_command),
+            mcp_args: Some(mcp_args),
+            mcp_url: Some(mcp_url),
+            mcp_token: Some(mcp_token),
+            mcp_search_tool: Some(mcp_search_tool),
+            mcp_read_tool: Some(mcp_read_tool),
             user_name: Some(user_name),
             calendar: Some(calendar),
             webhook: Some(webhook),
@@ -207,6 +250,12 @@ impl CopilotSettingsState {
             instructions: self.instructions.clone()?,
             leadlord_cli: self.leadlord_cli.clone()?,
             leadlord_token: self.leadlord_token.clone()?,
+            mcp_command: self.mcp_command.clone()?,
+            mcp_args: self.mcp_args.clone()?,
+            mcp_url: self.mcp_url.clone()?,
+            mcp_token: self.mcp_token.clone()?,
+            mcp_search_tool: self.mcp_search_tool.clone()?,
+            mcp_read_tool: self.mcp_read_tool.clone()?,
             user_name: self.user_name.clone()?,
             calendar: self.calendar.clone()?,
             webhook: self.webhook.clone()?,
@@ -228,6 +277,12 @@ pub(super) struct CopilotSectionModel {
     instructions: Entity<InputState>,
     leadlord_cli: Entity<InputState>,
     leadlord_token: Entity<InputState>,
+    mcp_command: Entity<InputState>,
+    mcp_args: Entity<InputState>,
+    mcp_url: Entity<InputState>,
+    mcp_token: Entity<InputState>,
+    mcp_search_tool: Entity<InputState>,
+    mcp_read_tool: Entity<InputState>,
     user_name: Entity<InputState>,
     calendar: Entity<InputState>,
     webhook: Entity<InputState>,
@@ -314,6 +369,12 @@ impl SettingsShell {
         let instructions = read(&self.copilot.instructions, cx);
         let leadlord_cli = read(&self.copilot.leadlord_cli, cx);
         let leadlord_token = read(&self.copilot.leadlord_token, cx);
+        let mcp_command = read(&self.copilot.mcp_command, cx);
+        let mcp_args = read(&self.copilot.mcp_args, cx);
+        let mcp_url = read(&self.copilot.mcp_url, cx);
+        let mcp_token = read(&self.copilot.mcp_token, cx);
+        let mcp_search_tool = read(&self.copilot.mcp_search_tool, cx);
+        let mcp_read_tool = read(&self.copilot.mcp_read_tool, cx);
         let user_name = read(&self.copilot.user_name, cx);
         let calendar = read(&self.copilot.calendar, cx);
         let webhook = read(&self.copilot.webhook, cx);
@@ -323,6 +384,24 @@ impl SettingsShell {
             }
             if let Some(token) = leadlord_token {
                 settings.leadlord_bws_access_token = token;
+            }
+            if let Some(command) = mcp_command {
+                settings.mcp_brain.command = command;
+            }
+            if let Some(args) = mcp_args {
+                settings.mcp_brain.args = split_mcp_args(&args);
+            }
+            if let Some(url) = mcp_url {
+                settings.mcp_brain.url = url;
+            }
+            if let Some(token) = mcp_token {
+                settings.mcp_brain.bearer_token = token;
+            }
+            if let Some(search_tool) = mcp_search_tool {
+                settings.mcp_brain.search_tool = search_tool;
+            }
+            if let Some(read_tool) = mcp_read_tool {
+                settings.mcp_brain.read_tool = read_tool;
             }
             if let Some(user_name) = user_name {
                 settings.user_name = user_name;
@@ -423,6 +502,12 @@ pub(super) fn section(
         instructions,
         leadlord_cli,
         leadlord_token,
+        mcp_command,
+        mcp_args,
+        mcp_url,
+        mcp_token,
+        mcp_search_tool,
+        mcp_read_tool,
         user_name,
         calendar,
         webhook,
@@ -537,6 +622,19 @@ pub(super) fn section(
                 source == settings.brain_source,
                 cx,
                 move |settings| settings.brain_source = source,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mcp_transport_chips = McpTransport::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(index, transport)| {
+            chip(
+                format!("copilot-settings-mcp-transport-{index}"),
+                transport.label(),
+                transport == settings.mcp_brain.transport,
+                cx,
+                move |settings| settings.mcp_brain.transport = transport,
             )
         })
         .collect::<Vec<_>>();
@@ -843,6 +941,8 @@ pub(super) fn section(
         .children(live_insights)
         .children(past_meetings);
         let leadlord = settings.brain_source == BrainSource::Leadlord;
+        let mcp = settings.brain_source == BrainSource::Mcp;
+        let mcp_stdio = settings.mcp_brain.transport == McpTransport::Stdio;
         let connections = advanced_group(
             "settings-group-copilot-advanced-connections",
             "Connections",
@@ -889,6 +989,75 @@ pub(super) fn section(
                     "For the Leadlord brain. Stored on this computer.",
                     &leadlord_token,
                     "copilot-settings-save-leadlord-token",
+                    theme,
+                    cx,
+                ))
+        })
+        .when(mcp, |group| {
+            group
+                .child(chip_row(
+                    "MCP transport",
+                    "How AgentDictate connects to your MCP knowledge server",
+                    mcp_transport_chips,
+                    theme,
+                ))
+                .when(mcp_stdio, |group| {
+                    group
+                        .child(input_save_row(
+                            "copilot-settings-mcp-command",
+                            "MCP command",
+                            "Executable name or path (e.g. node, npx, uvx)",
+                            &mcp_command,
+                            "copilot-settings-save-mcp-command",
+                            theme,
+                            cx,
+                        ))
+                        .child(input_save_row(
+                            "copilot-settings-mcp-args",
+                            "MCP arguments",
+                            "Arguments passed to the MCP command",
+                            &mcp_args,
+                            "copilot-settings-save-mcp-args",
+                            theme,
+                            cx,
+                        ))
+                })
+                .when(!mcp_stdio, |group| {
+                    group
+                        .child(input_save_row(
+                            "copilot-settings-mcp-url",
+                            "MCP endpoint URL",
+                            "HTTPS or loopback Streamable HTTP endpoint",
+                            &mcp_url,
+                            "copilot-settings-save-mcp-url",
+                            theme,
+                            cx,
+                        ))
+                        .child(input_save_row(
+                            "copilot-settings-mcp-token",
+                            "MCP bearer token",
+                            "Optional. Stored on this computer.",
+                            &mcp_token,
+                            "copilot-settings-save-mcp-token",
+                            theme,
+                            cx,
+                        ))
+                })
+                .child(input_save_row(
+                    "copilot-settings-mcp-search-tool",
+                    "MCP search tool",
+                    "Optional tool name; leave blank to use MCP resources",
+                    &mcp_search_tool,
+                    "copilot-settings-save-mcp-search-tool",
+                    theme,
+                    cx,
+                ))
+                .child(input_save_row(
+                    "copilot-settings-mcp-read-tool",
+                    "MCP read tool",
+                    "Optional tool name to fetch matched pages",
+                    &mcp_read_tool,
+                    "copilot-settings-save-mcp-read-tool",
                     theme,
                     cx,
                 ))
