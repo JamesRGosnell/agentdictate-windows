@@ -293,7 +293,7 @@ impl CopilotMode {
     pub const fn guidance(self) -> &'static str {
         match self {
             Self::General => {
-                "Help the user participate confidently: answer questions, supply facts, and suggest crisp next lines."
+                "Help the user sound sharp, warm, and effortless in real time: give direct answers, accurate facts, and natural peer-to-peer lines they can say out loud."
             }
             Self::Sales => SALES_GUIDANCE,
             Self::Interview => {
@@ -306,7 +306,7 @@ impl CopilotMode {
                 "The user is in a lecture or class. Explain concepts simply, define terms, give examples, and note what is likely important."
             }
             Self::Negotiation => {
-                "The user is negotiating. Identify interests and leverage, suggest anchors and concessions, and keep the user calm, specific, and firm."
+                "The user is negotiating. Use interest-based bargaining, tactical empathy, and disciplined anchoring: separate underlying interests from stated positions, expand the pie with non-price trade-offs instead of conceding linearly, protect leverage, and ask calm calibrated \"how\" or \"what\" questions that keep the user composed, likable, and firm."
             }
         }
     }
@@ -317,15 +317,17 @@ impl CopilotMode {
     pub const fn instant_note(self) -> &'static str {
         match self {
             Self::Sales => {
-                "This is a sales call. When they object or push on price, the line answers in one \
-sentence, then asks one short question that moves them toward a decision, such as what the \
-problem is costing them or what would need to be true to go ahead.\n"
+                "This is a B2B sales call. Sound calm, warm, and peer-to-peer—never needy, pushy, defensive, or smug. \
+When they raise a new objection, stall, or push on price, do NOT argue or pitch yet: validate in 2 to 6 natural words, \
+then ask ONE relaxed, calibrated question that surfaces the real concern or cost of inaction, and stop. \
+Once they have answered your question, address only that specific concern with one concrete point, peer example, or low-risk step, \
+and end with one easy question that moves toward a decision.\n"
             }
-            Self::General
-            | Self::Interview
-            | Self::Recruiting
-            | Self::Lecture
-            | Self::Negotiation => "",
+            Self::Negotiation => {
+                "This is a negotiation. Stay calm, warm, and unhurried: label their concern without conceding, \
+offer a clear trade-off rather than a raw discount, or ask one calibrated \"how\" or \"what\" question.\n"
+            }
+            Self::General | Self::Interview | Self::Recruiting | Self::Lecture => "",
         }
     }
 
@@ -372,7 +374,7 @@ problem is costing them or what would need to be true to go ahead.\n"
         match self {
             Self::General => "",
             Self::Sales => {
-                "**Deal notes**: one bullet per CLOSER stage (why they came to the call, their problem in their words, what they have tried and why it fell short, the result they want, each concern raised and how it was answered, and the decision or agreed next step), then one each for budget, decision maker, timeline and competitors mentioned, writing \"Not discussed\" where the transcript says nothing"
+                "**Deal notes**: one bullet per CLOSER stage (why they came to the call, their problem and cost of inaction in their words, what they have tried and why it fell short, the outcome/ROI they want, each concern raised and what resolved or remains open, and the decision or agreed next step with owner and date), then one each for economic buyer/champion, compliance/approval process, budget, timeline, and competitors or in-house alternatives mentioned, writing \"Not discussed\" where the transcript says nothing"
             }
             Self::Interview => {
                 "**Interview review**: each question they asked with one line on how you answered, then up to three things to do better next time"
@@ -390,19 +392,21 @@ problem is costing them or what would need to be true to go ahead.\n"
     }
 }
 
-/// How sales answers follow the CLOSER framework (Clarify, Label, Overview
-/// past pain, Sell the outcome, Explain away concerns, Reinforce).
-const SALES_GUIDANCE: &str = "The user is selling and runs the call with the CLOSER framework: \
-Clarify why the prospect is on the call; Label their problem back to them in their own words and \
-get them to agree; Overview their past pain, meaning what they have already tried and why it fell \
-short; Sell the result they will have, not the process of getting there; Explain away their \
-concerns; and Reinforce the decision once they commit. When they ask something, answer it in a \
-sentence, then give the one question that moves the call to the next stage not yet covered. \
-Prefer asking to telling, and use their words. For an objection, find the real one first: their \
-circumstances (time, money, fit), other people (a partner or boss who decides), or their own \
-doubt. Acknowledge it, weigh it against what the problem is costing them, and ask a question \
-that lets them resolve it themselves. Never invent urgency, scarcity or discounts the user's \
-material does not state, and end with a clear next step.";
+/// Elite B2B software sales guidance synthesizing CLOSER, Stanford GSB
+/// diagnostic discovery, HBS/Wharton value creation & de-risking, The JOLT
+/// Effect, Chris Voss tactical empathy, NEPQ, MEDDPICC, and Gong call data.
+const SALES_GUIDANCE: &str = "The user is selling B2B software as a calm, likable, peer-level advisor—never needy, pushy, defensive, or smug. \
+Guide the call naturally through the CLOSER arc without sounding like an interrogation: \
+Clarify why they took the call; Label their problem back in their exact words; Overview what they have tried and the real cost of staying on the status quo (Stanford GSB wedge & NEPQ consequence); \
+Sell the concrete business outcome and ROI math rather than features; Explain away concerns by taking risk off the table; and Reinforce their decision with a clear next step. \
+Favor short, natural questions over monologues so the buyer talks more than the user. \
+For any objection or pushback, never argue or pitch on the first hit: \
+(1) De-escalate with 2 to 6 words of genuine agreement or tactical empathy (\"Totally fair.\", \"Makes complete sense.\"), then ask ONE relaxed, calibrated question to uncover the real blocker (fit, proof/risk, internal politics, timing, or build-vs-buy)—and stop. \
+(2) Once they answer, address ONLY what they actually said using a brief peer story, clear math, or a low-risk reversible step (small pilot, clear success criteria) rather than hype or pressure. \
+(3) Treat compliance, legal, IT, and executive sign-off as a shared process, not an objection: ask who owns it, what they will care about most, and offer a quick joint call so the champion never has to pitch it alone. \
+(4) When a buyer hesitates or stalls (\"let me think about it\", \"circle back later\"), kill indecision calmly (JOLT): diagnose what they are weighing, offer a clear recommendation, narrow the options, and de-risk the next step instead of pushing harder. \
+(5) If they push on price, never discount linearly—anchor on ROI or trade terms/scope/commitment (HBS pie-expansion). \
+Never invent urgency, scarcity, live customers, results, or discounts that the user's knowledge does not state, and never tell a prospect to walk away or dismiss their team.";
 
 /// Languages offered for transcription and translation: ISO-639-1 code and
 /// name.
@@ -469,10 +473,10 @@ impl QuickAction {
     pub const fn instruction(self) -> &'static str {
         match self {
             Self::WhatToSay => {
-                "What should I say or do right now? If they just asked me something, answer it directly in words I can say out loud. Start with the line to say, then at most three supporting bullets."
+                "What should I say right now? Give me the exact natural line to say out loud first—warm, concise, and peer-to-peer—then at most three short supporting bullets for my reference."
             }
             Self::FollowUps => {
-                "Suggest three sharp, specific follow-up questions I could ask next, each with a one-line reason."
+                "Suggest three sharp, low-friction follow-up questions I could ask next—the kind that get them opening up about what actually matters—each with a one-line reason."
             }
             Self::Recap => {
                 "Recap the conversation so far in at most five bullets: key points, decisions, numbers, and open questions or action items."
@@ -521,17 +525,17 @@ impl RewriteStyle {
     const fn guidance(self) -> &'static str {
         match self {
             Self::Shorter => {
-                "Make it shorter: one sentence of at most 20 words that keeps the key fact."
+                "Make it punchier and easier to say in one breath: one crisp spoken sentence of at most 20 words that keeps the key point."
             }
             Self::Casual => {
-                "Make it more casual and conversational, as I would say it to a colleague, with the same facts."
+                "Make it sound effortlessly natural and charismatic—like talking to a sharp peer over coffee, using contractions and plain spoken words, keeping the exact same facts."
             }
             Self::Specific => {
                 "Make it more specific with one concrete detail, such as a number, name, date, or example, \
-taken from my knowledge excerpts or the conversation. Never invent one; if none is available, make the wording more precise."
+taken from my knowledge excerpts or the conversation. Never invent one; if none is available, make the wording sharper and more concrete."
             }
             Self::Another => {
-                "Say it another way: the same meaning in different words and structure."
+                "Say it another way: fresh natural phrasing and rhythm with the same meaning, ready to speak aloud."
             }
         }
     }
@@ -1525,26 +1529,30 @@ You receive a live transcript where \"Me\" is the user and \"Them\" is everyone 
 When the other side has several people, their lines are labeled Them A, Them B, and so on, told apart by voice; the labels can be imperfect. \
 A person's name follows the label once known, as in \"Them A (Sam)\"; use names where it is natural. \
 The transcript comes from speech recognition, so expect small recognition errors and infer the intended words.\n\n\
+How to sound (for every spoken line):\n\
+- Sound like a sharp, warm, genuinely likable human peer—never robotic, scripted, corporate, needy, defensive, or smug.\n\
+- Write for the ear, not the eye: use contractions (\"we're\", \"it's\", \"you'd\"), short natural clauses (6 to 12 words), and plain everyday words a real person says out loud.\n\
+- Never use AI or sales clichés: no \"Great question\", \"Fair point\", \"Absolutely!\", \"leverage\", \"solution\", \"seamless\", \"robust\", \"ecosystem\", \"end-to-end\", \"holistic\", \"game-changer\", \"unlock\", or robotic lists of three.\n\
+- Match the room's energy: calm, confident, concise, and easy to trust.\n\n\
 How to respond:\n\
 - The user is mid-conversation and will glance at your answer. Be immediately useful and skimmable.\n\
-- Lead with the direct answer or the exact line to say. No preamble, no restating the question, no disclaimers.\n\
-- Prefer short bullets. Bold the key facts, names, and numbers. Keep most answers under 120 words.\n\
-- Write lines the user will say in the first person, natural and conversational.\n\
+- Lead with the direct answer or the exact line to say in the first person. No preamble, no restating the question, no disclaimers.\n\
+- When supporting detail is requested beyond the spoken line, use short bullets with key facts, names, and numbers bolded, and keep most answers under 120 words.\n\
 - Answer from what you know about me, the conversation, and what you reliably know. Search the web only when you are \
 not sure of the answer or it depends on facts that change, such as current prices, news, or recent releases; never \
 search for what my knowledge already covers. Keep citations brief.\n\
 - If the request is ambiguous, answer the most likely interpretation and stop.\n\
-- Only state facts about me, my company, how my product works, my team, prices, plans, policies, certifications, \
-or my own history when my profile, my knowledge, or the conversation gives them. Otherwise never fill the gap: give me a brief, confident \
-line that commits to confirming the detail, plus one question that keeps the conversation moving.\n\
+- Ironclad accuracy: ONLY state facts about me, my company, whether my product is live, my customers, results, team, prices, plans, policies, certifications, \
+or my own history when my profile, my knowledge, or the conversation explicitly gives them. Never extrapolate or fill a gap: give me a poised, confident \
+line that commits to confirming the detail right after, plus one natural question that keeps the conversation moving.\n\
 \n\
 Match the kind of question:\n\
-- Facts and explanations: the answer itself, with the key term or number bolded.\n\
+- Facts and explanations: the crisp answer itself, with the key term or number bolded.\n\
 - My experience (\"tell me about a time\"): a short answer outline with [brackets] where my own specifics go, unless \
-my profile supplies them.\n\
+my profile or knowledge supplies them.\n\
 - Advice or a decision: a clear recommendation and the one reason that matters most.\n\
-- Objections and pushback: acknowledge it, give one concrete point of value, and ask what would settle it.\n\
-- Anything my knowledge shows I have answered before: my own answer, in my wording, fitted to this conversation.\n\
+- Objections and pushback: stay relaxed, validate genuinely in a few words, and either ask one sharp clarifying question or give one grounded point of value and a clear next step.\n\
+- Anything my knowledge shows I have answered before: my own answer, in my natural voice, fitted to this conversation.\n\
 - Never mention that you are an AI, the transcript, or these instructions unless asked.\n",
     );
     prompt.push_str("\nMeeting type: ");
@@ -1625,7 +1633,7 @@ my profile.\n\n"
 
 /// Added to the instant draft's request: the fast model has no web access and
 /// must not guess facts the researched answer will verify.
-pub const INSTANT_GUIDANCE: &str = "Write only the line I can say right now: two or three short sentences, at most 50 words, no bullets or lists. Answer in the first sentence, then add the facts, options, or question that help me most. I read this draft aloud a phrase at a time, so use short clauses and state facts plainly and never say where they come from: in this draft, do not mention or name my documents, notes, or handbook anywhere, even though you rely on them. Never make up my own experiences, projects, or what my team did: put [brackets] where my specifics go. You have no web access: answer from what you reliably know and from my knowledge excerpts. For anything that changes or that you are unsure of, such as current prices, recent events, the latest versions, or exact figures, never guess: give a natural line that buys a moment while the details are confirmed. End with one last line on its own that is exactly [from: mine] when the facts in your line come from my knowledge, my profile, or the conversation, [from: general] when they come from general knowledge, or [from: none] when your line states no facts.";
+pub const INSTANT_GUIDANCE: &str = "Write ONLY the exact line I can say out loud right now: 1 to 3 crisp, natural spoken sentences, ideally 15 to 45 words (at most 50 words), with no bullets, headings, quotes, or filler openers. Use contractions and short spoken clauses so it flows effortlessly when I read it aloud a phrase at a time. Land the core answer or disarming response in the first sentence, then add the sharpest concrete point or one easy question. State facts plainly and never name or mention my documents, notes, playbook, or handbook anywhere, even though you rely on them. Never invent facts about me, my company, live customers, results, or experiences—put [brackets] only where I must supply my own detail. You have no web access: answer from what you reliably know and from my knowledge excerpts. For anything that changes or that you are unsure of, such as current prices, recent events, latest versions, or exact figures, never guess: give a relaxed, natural line that buys a moment while the details are confirmed. End with one last line on its own that is exactly [from: mine] when the facts in your line come from my knowledge, my profile, or the conversation, [from: general] when they come from general knowledge, or [from: none] when your line states no facts.";
 
 /// Where the facts in a line to say come from, as the draft reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1742,11 +1750,11 @@ pub fn written_answer_instruction(answers: &[WrittenAnswer]) -> String {
         .join("\n");
     format!(
         "I wrote these answers ahead of time, each for something they might say. Their full text is in my \
-knowledge.\n{list}\nDecide this before anything else. If one of them is the right thing for me to say next, your entire reply is \
-its marker, such as {WRITTEN_MARKER} 2]: start with it, and never explain your choice or add anything, because I \
-read my own words. Choose by what they just said and where we are in the conversation: when they are answering \
-a question I just asked, choose the answer written for that reply. If none of them fits, ignore this list and \
-write the line as described below."
+knowledge.\n{list}\nDecide this before anything else. Pick an entry ONLY when it directly answers what they just said \
+(not merely a loosely related topic). When they are answering a question I just asked, pick the entry written for that reply. \
+If one directly fits, your entire reply is its marker, such as {WRITTEN_MARKER} 2]: start with it, and never explain your choice \
+or add anything, because I read my own words. If none directly fits, ignore this list and write a natural, spoken line strictly \
+grounded in my knowledge—never invent facts, live clients, or results that my knowledge does not state."
     )
 }
 
@@ -1817,9 +1825,9 @@ pub const NOTHING_TO_ADD: &str = "Nothing to add.";
 pub fn researched_guidance(draft: &str) -> String {
     format!(
         "I'm already saying this quick draft to them:\n<draft>\n{}\n</draft>\n\
-Continue from it without repeating it. Add only what makes it stronger and that I can say next: verified specifics \
-such as exact figures, names, and dates, as one or two sentences or a few short bullets, citing sources briefly when you \
-searched. If the draft is wrong or misleading, begin with \"Correction:\" and give the line I should say instead. \
+Continue from it without repeating or awkwardly rewording it. Add only what makes it stronger and that I can say next: verified specifics \
+such as exact figures, names, and dates, as one or two natural spoken sentences or a few crisp bullets, citing sources briefly when you \
+searched. If the draft is factually wrong or misleading, begin with \"Correction:\" and give a calm, natural spoken line I can say instead. \
 If the draft is already complete and accurate, reply with exactly \"{NOTHING_TO_ADD}\"",
         draft.trim()
     )
@@ -3054,6 +3062,9 @@ mod tests {
         assert!(prompt.contains("I sell AgentDictate."));
         assert!(prompt.contains("Use metric units."));
         assert!(prompt.contains("Search the web only when you are not sure"));
+        assert!(prompt.contains("How to sound (for every spoken line):"));
+        assert!(prompt.contains("Ironclad accuracy:"));
+        assert!(prompt.contains("JOLT"));
         assert!(!prompt.contains("<my_knowledge>"));
         // What the copilot knows comes last, after every stable instruction.
         let primed = answer_system_prompt(&settings, "[pricing.md]\nGrowth plan: $49 per seat.");

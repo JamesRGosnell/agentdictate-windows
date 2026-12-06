@@ -924,6 +924,27 @@ fn supports_server_fallback(model: &str) -> bool {
     .contains(&model)
 }
 
+/// Anthropic models that rejected optional fields (`output_config`, `thinking`,
+/// or `fallbacks`) in this process, so later requests skip the failed round trip.
+static ANTHROPIC_PLAIN_MODELS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn anthropic_prefers_plain(model: &str) -> bool {
+    ANTHROPIC_PLAIN_MODELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|known| known == model)
+}
+
+fn remember_anthropic_plain(model: &str) {
+    let mut plain = ANTHROPIC_PLAIN_MODELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !plain.iter().any(|known| known == model) {
+        plain.push(model.to_owned());
+    }
+}
+
 impl AnswerProvider for AnthropicProvider {
     fn decide(&self, decision: &Decision) -> Option<Result<f32, String>> {
         self.decider.as_ref()?.decide(decision)
@@ -937,8 +958,13 @@ impl AnswerProvider for AnthropicProvider {
     ) -> Result<(), String> {
         let deadlines = self.deadlines.unwrap_or_else(|| deadlines_for(request));
         // The first attempt opts into effort control and server-side refusal
-        // fallbacks; a plain request is retried if the account rejects them.
-        for full in [true, false] {
+        // fallbacks unless this model already rejected them in this process.
+        let attempts: &[bool] = if anthropic_prefers_plain(&request.model) {
+            &[false]
+        } else {
+            &[true, false]
+        };
+        for &full in attempts {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -968,7 +994,11 @@ impl AnswerProvider for AnthropicProvider {
             }
             let body = response.text().unwrap_or_default();
             if full && status == StatusCode::BAD_REQUEST {
-                tracing::warn!("Anthropic rejected optional request fields; retrying plainly");
+                remember_anthropic_plain(&request.model);
+                tracing::warn!(
+                    model = %request.model,
+                    "Anthropic rejected optional request fields; retrying plainly"
+                );
                 continue;
             }
             return Err(http_failure("Anthropic", status, &body));

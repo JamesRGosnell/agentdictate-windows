@@ -7,6 +7,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -609,8 +610,8 @@ pub(crate) struct Engine {
     knowledge_fingerprint: Option<u64>,
     knowledge_loading: bool,
     knowledge_checked_at: Instant,
-    /// The answer lanes have read the primer.
-    primed: bool,
+    /// Hash of the system prompt last primed onto the answer lanes.
+    primed_system_hash: Option<u64>,
     notes_path: Option<PathBuf>,
     /// The follow-up email written with the notes.
     follow_up_email: Option<EmailDraft>,
@@ -719,7 +720,7 @@ impl Engine {
             knowledge_fingerprint: None,
             knowledge_loading: false,
             knowledge_checked_at: Instant::now(),
-            primed: false,
+            primed_system_hash: None,
             notes_path: None,
             follow_up_email: None,
             sending: None,
@@ -930,7 +931,8 @@ impl Engine {
             user: "OK?".to_owned(),
             image_jpeg: None,
             model: settings.answer_model(),
-            effort: CopilotEffort::Low,
+            // Warm-up only opens TLS connections; no reasoning needed.
+            effort: CopilotEffort::None,
             web_search: false,
             max_output_tokens: 16,
             cache_key: format!("{}-warm-up", self.session_key),
@@ -960,18 +962,27 @@ impl Engine {
     }
 
     /// Sends the answer lanes their standing instructions, with everything
-    /// the copilot knows about the user, once at the start: the provider
-    /// keeps them read, so the first question is as quick as later ones.
+    /// the copilot knows about the user, once at the start (and again if the
+    /// system prompt changes mid-call): the provider keeps them cached, so
+    /// answers start faster even when a live brain is also selected.
     fn prime_answer_lanes(&mut self) {
-        if self.primed
-            || self.settings.brain_source != BrainSource::None
-            || self.knowledge.primer().len() < PRIME_MIN_CHARS
+        if self.knowledge.primer().len() < PRIME_MIN_CHARS
             || self.settings.provider == CopilotProvider::ClaudeCode
         {
             return;
         }
-        self.primed = true;
         let system = answer_system_prompt(&self.settings, self.knowledge.primer());
+        let mut hasher = DefaultHasher::new();
+        system.hash(&mut hasher);
+        self.settings.provider.hash(&mut hasher);
+        self.settings.fast_model().hash(&mut hasher);
+        self.settings.answer_model().hash(&mut hasher);
+        self.settings.web_search.hash(&mut hasher);
+        let hash = hasher.finish();
+        if self.primed_system_hash == Some(hash) {
+            return;
+        }
+        self.primed_system_hash = Some(hash);
         // Each lane is primed as its answers are asked for, so the same
         // prefix is found again.
         let lanes = [
@@ -1327,6 +1338,17 @@ impl Engine {
             || previous.meeting_goal != self.settings.meeting_goal
         {
             self.rebuild_checklist();
+        }
+        if previous.mode != self.settings.mode
+            || previous.profile != self.settings.profile
+            || previous.custom_instructions != self.settings.custom_instructions
+            || previous.translate_to != self.settings.translate_to
+            || previous.provider != self.settings.provider
+            || previous.web_search != self.settings.web_search
+            || previous.answer_models != self.settings.answer_models
+            || previous.fast_models != self.settings.fast_models
+        {
+            self.prime_answer_lanes();
         }
         if previous.capture_microphone != self.settings.capture_microphone
             || previous.capture_system_audio != self.settings.capture_system_audio
@@ -2548,13 +2570,9 @@ impl Engine {
             ),
             image_jpeg: None,
             model: settings.answer_model(),
-            // A verdict needs no reasoning; Claude would otherwise think
-            // before it, taking up to two seconds.
-            effort: if self.settings.provider == CopilotProvider::AnthropicApi {
-                CopilotEffort::None
-            } else {
-                CopilotEffort::Low
-            },
+            // A verdict needs no reasoning; providers that require reasoning
+            // automatically fall back to low effort and remember that model.
+            effort: CopilotEffort::None,
             web_search: false,
             max_output_tokens: 200,
             cache_key: format!("{}-turns", self.session_key),
@@ -3005,7 +3023,7 @@ impl Engine {
         if catch_up {
             settings.set_answer_model(model.clone());
             settings.web_search = false;
-            settings.effort = CopilotEffort::Low;
+            settings.effort = CopilotEffort::None;
         }
         let fast_model = settings.fast_model();
         // The instant draft also helps when it uses the answer model: without
@@ -3031,31 +3049,55 @@ impl Engine {
                     return;
                 }
                 let started = Instant::now();
-                let image = if use_screen {
-                    match platform.capture_screen() {
-                        Ok(jpeg) => Some(Arc::new(jpeg)),
-                        Err(error) => {
-                            tracing::warn!(%error, "screen capture failed");
-                            None
-                        }
-                    }
+                // Capture the screen and query any selected brain in parallel
+                // so neither blocks the other before the instant draft begins.
+                let (image, brain_result) = if use_screen
+                    && settings.brain_source != BrainSource::None
+                {
+                    std::thread::scope(|threads| {
+                        let screen_job = threads.spawn(|| platform.capture_screen());
+                        let brain_res = brain(&settings, &brain_query);
+                        let screen_res = screen_job
+                            .join()
+                            .unwrap_or_else(|_| Err("screen capture thread stopped".into()));
+                        (
+                            match screen_res {
+                                Ok(jpeg) => Some(Arc::new(jpeg)),
+                                Err(error) => {
+                                    tracing::warn!(%error, "screen capture failed");
+                                    None
+                                }
+                            },
+                            Some(brain_res),
+                        )
+                    })
                 } else {
-                    None
+                    let image = if use_screen {
+                        match platform.capture_screen() {
+                            Ok(jpeg) => Some(Arc::new(jpeg)),
+                            Err(error) => {
+                                tracing::warn!(%error, "screen capture failed");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let brain_res = (settings.brain_source != BrainSource::None)
+                        .then(|| brain(&settings, &brain_query));
+                    (image, brain_res)
                 };
                 // A brain adds to the user's own documents; it never replaces
                 // them.
-                let knowledge = if settings.brain_source == BrainSource::None {
-                    knowledge
-                } else {
-                    match brain(&settings, &brain_query) {
-                        Ok(context) => format!("{context}\n{knowledge}"),
-                        Err(error) => {
-                            gate.send(CopilotEvent::Notice(error.to_string()));
-                            format!(
-                                "The selected {} brain is unavailable. Answer from my documents below when they cover the question; otherwise state that you could not check it, and do not invent its contents.\n{knowledge}",
-                                settings.brain_source.label()
-                            )
-                        }
+                let knowledge = match brain_result {
+                    None => knowledge,
+                    Some(Ok(context)) => format!("{context}\n{knowledge}"),
+                    Some(Err(error)) => {
+                        gate.send(CopilotEvent::Notice(error.to_string()));
+                        format!(
+                            "The selected {} brain is unavailable. Answer from my documents below when they cover the question; otherwise state that you could not check it, and do not invent its contents.\n{knowledge}",
+                            settings.brain_source.label()
+                        )
                     }
                 };
                 if cancel.load(Ordering::Relaxed) {
@@ -3400,12 +3442,9 @@ impl Engine {
             }
             RewriteEngine::Quickest => (fallback, None),
         };
-        // A line to say needs no reasoning first; Claude skips thinking.
-        let effort = if claude_api && self.settings.rewrite_engine == RewriteEngine::ClaudeSonnet {
-            CopilotEffort::None
-        } else {
-            CopilotEffort::Low
-        };
+        // A line to say needs no reasoning first; providers that require
+        // reasoning automatically fall back to low effort.
+        let effort = CopilotEffort::None;
         let mut request = AnswerRequest {
             system: answer_system_prompt(&self.settings, self.knowledge.primer()),
             user: answer_user_prompt(
@@ -7469,7 +7508,7 @@ mod tests {
                     .all(|request| request.system.contains("Refunds within 30 days."))
             );
         }
-        // A reload does not prime again.
+        // A reload with unchanged content does not prime again.
         engine.handle(EngineMsg::KnowledgeLoaded {
             knowledge: Arc::new(Knowledge::load(&documents, None)),
             fingerprint: 2,
@@ -7487,6 +7526,41 @@ mod tests {
                 && !request.user.contains("Refunds within 30 days.")
         }));
         assert_eq!(requests.len() - answers.len(), 2);
+    }
+
+    #[test]
+    fn answer_lanes_prime_even_with_a_selected_brain_and_reprime_when_playbook_changes() {
+        let (mut engine, _incoming, _events, requests, directory) = harness(CopilotSettings {
+            auto_answer: false,
+            brain_source: BrainSource::PersonalHq,
+            ..CopilotSettings::default()
+        });
+        let documents = directory.path().join("knowledge");
+        std::fs::create_dir_all(&documents).unwrap();
+        let v1 = format!("# Playbook\n\nVersion one. {}", "Details. ".repeat(600));
+        std::fs::write(documents.join("sales.md"), &v1).unwrap();
+        engine.handle(EngineMsg::KnowledgeLoaded {
+            knowledge: Arc::new(Knowledge::load(&documents, None)),
+            fingerprint: 1,
+        });
+        wait_for_requests(&requests, 2);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+
+        // Editing the playbook mid-call updates the system prompt and primes again.
+        let v2 = format!("# Playbook\n\nVersion two. {}", "Details. ".repeat(600));
+        std::fs::write(documents.join("sales.md"), &v2).unwrap();
+        engine.handle(EngineMsg::KnowledgeLoaded {
+            knowledge: Arc::new(Knowledge::load(&documents, None)),
+            fingerprint: 2,
+        });
+        wait_for_requests(&requests, 4);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests[2..]
+                .iter()
+                .all(|request| request.system.contains("Version two."))
+        );
     }
 
     #[test]

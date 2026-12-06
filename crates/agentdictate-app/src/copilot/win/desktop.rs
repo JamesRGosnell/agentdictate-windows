@@ -73,9 +73,11 @@ fn looks_blank(pixels: &[u8]) -> bool {
 }
 
 fn encode_jpeg(width: u32, height: u32, pixels: &[u8], max_edge: u32) -> Result<Vec<u8>, String> {
-    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
-    for pixel in pixels.chunks_exact(4) {
-        rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+    let mut rgb = vec![0u8; (width * height * 3) as usize];
+    for (pixel, out) in pixels.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+        out[0] = pixel[2];
+        out[1] = pixel[1];
+        out[2] = pixel[0];
     }
     let image: ImageBuffer<Rgb<u8>, Vec<u8>> =
         ImageBuffer::from_raw(width, height, rgb).ok_or("screen capture was incomplete")?;
