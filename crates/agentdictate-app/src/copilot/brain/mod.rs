@@ -12,16 +12,18 @@ use std::{
 
 use agentdictate_core::{BrainSource, CopilotSettings};
 use anyhow::{Context, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub(super) const MAX_RESPONSE: u64 = 256 * 1024;
 pub(super) const PAGE_CHARS: usize = 4_000;
 pub(super) const MAX_EXCERPTS: usize = 2;
-/// Bounded in-memory cache of brain pages keyed by `(source, scope, id/path, revision)`.
+/// Bounded revision-keyed cache of brain pages keyed by `(source, scope, id/path, revision)`.
 /// Because search always runs live and returns current revisions, a matching
-/// revision is guaranteed fresh while skipping redundant HTTP, CLI, or MCP page reads.
-const MAX_CACHED_PAGES: usize = 32;
+/// revision is guaranteed fresh while skipping redundant HTTP, CLI, or MCP page reads
+/// even across separate calls.
+const MAX_CACHED_PAGES: usize = 64;
+const BRAIN_PAGE_CACHE_FILE: &str = "brain-page-cache.json";
 
 /// One search match returned by a [`KnowledgeConnector`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,7 +62,7 @@ pub(super) trait KnowledgeConnector: Sync {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PageCacheKey {
     source: BrainSource,
     scope: String,
@@ -68,34 +70,97 @@ struct PageCacheKey {
     revision: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CachedPage {
     key: PageCacheKey,
     title: String,
     text: String,
 }
 
-static BRAIN_PAGE_CACHE: Mutex<Vec<CachedPage>> = Mutex::new(Vec::new());
+struct BrainPageCache {
+    loaded: bool,
+    entries: Vec<CachedPage>,
+}
+
+static BRAIN_PAGE_CACHE: Mutex<BrainPageCache> = Mutex::new(BrainPageCache {
+    loaded: false,
+    entries: Vec::new(),
+});
+
+fn brain_cache_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::AppPaths::from_environment()
+        .ok()
+        .map(|paths| paths.cache.join(BRAIN_PAGE_CACHE_FILE))
+}
+
+fn load_cache_from(path: &std::path::Path) -> Vec<CachedPage> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<CachedPage> = serde_json::from_slice(&bytes).unwrap_or_default();
+    if entries.len() > MAX_CACHED_PAGES {
+        let drop_count = entries.len() - MAX_CACHED_PAGES;
+        entries.drain(0..drop_count);
+    }
+    entries
+}
+
+fn save_cache_to(path: &std::path::Path, entries: &[CachedPage]) {
+    let Ok(bytes) = serde_json::to_vec(entries) else {
+        return;
+    };
+    if let Err(error) = agentdictate_runtime::write_atomic(path, &bytes, 0o600) {
+        tracing::debug!(%error, "could not persist brain page cache");
+    }
+}
+
+fn ensure_cache_loaded(cache: &mut BrainPageCache) {
+    if cache.loaded {
+        return;
+    }
+    cache.loaded = true;
+    if let Some(path) = brain_cache_path() {
+        cache.entries = load_cache_from(&path);
+    }
+}
 
 fn cached_page(key: &PageCacheKey) -> Option<(String, String)> {
-    let cache = BRAIN_PAGE_CACHE
+    let mut cache = BRAIN_PAGE_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ensure_cache_loaded(&mut cache);
     cache
+        .entries
         .iter()
         .find(|entry| &entry.key == key)
         .map(|entry| (entry.title.clone(), entry.text.clone()))
 }
 
 fn remember_page(key: PageCacheKey, title: String, text: String) {
-    let mut cache = BRAIN_PAGE_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.retain(|entry| entry.key != key);
-    if cache.len() >= MAX_CACHED_PAGES {
-        cache.remove(0);
+    let snapshot = {
+        let mut cache = BRAIN_PAGE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_cache_loaded(&mut cache);
+        // Drop any older revision of the same page so stale revisions don't
+        // consume cache slots as pages evolve.
+        cache.entries.retain(|entry| {
+            !(entry.key.source == key.source
+                && entry.key.scope == key.scope
+                && entry.key.id == key.id)
+        });
+        if cache.entries.len() >= MAX_CACHED_PAGES {
+            cache.entries.remove(0);
+        }
+        cache.entries.push(CachedPage { key, title, text });
+        brain_cache_path().map(|path| (path, cache.entries.clone()))
+    };
+    if let Some((path, entries)) = snapshot {
+        save_cache_to(&path, &entries);
     }
-    cache.push(CachedPage { key, title, text });
 }
 
 /// Shared HTTP client for Personal HQ reads so consecutive questions reuse the
@@ -797,5 +862,28 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn disk_page_cache_round_trips_and_tolerates_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BRAIN_PAGE_CACHE_FILE);
+        assert!(load_cache_from(&path).is_empty());
+
+        let entries = vec![CachedPage {
+            key: PageCacheKey {
+                source: BrainSource::Leadlord,
+                scope: r"C:\leadlord\hq-cli\index.ts".into(),
+                id: "pricing.md".into(),
+                revision: "12".into(),
+            },
+            title: "Pricing".into(),
+            text: "Standard plan: $2,500/mo".into(),
+        }];
+        save_cache_to(&path, &entries);
+        assert_eq!(load_cache_from(&path), entries);
+
+        std::fs::write(&path, "{broken json").unwrap();
+        assert!(load_cache_from(&path).is_empty());
     }
 }

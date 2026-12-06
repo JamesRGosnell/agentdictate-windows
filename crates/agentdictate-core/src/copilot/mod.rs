@@ -1,0 +1,18 @@
+//! Meeting copilot settings, the engine/UI message contract, and the
+//! platform-independent prompt and transcript logic behind live assistance.
+
+mod events;
+mod insights;
+mod notes;
+mod prompts;
+mod settings;
+mod speakers;
+mod turns;
+
+pub use events::*;
+pub use insights::*;
+pub use notes::*;
+pub use prompts::*;
+pub use settings::*;
+pub use speakers::*;
+pub use turns::*;

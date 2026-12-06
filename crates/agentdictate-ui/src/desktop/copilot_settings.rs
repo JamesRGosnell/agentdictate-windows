@@ -103,6 +103,10 @@ pub(super) struct CopilotSettingsState {
     user_name: Option<Entity<InputState>>,
     calendar: Option<Entity<InputState>>,
     webhook: Option<Entity<InputState>>,
+    shortcut_assist: Option<Entity<InputState>>,
+    shortcut_toggle: Option<Entity<InputState>>,
+    shortcut_ask: Option<Entity<InputState>>,
+    shortcut_catch_up: Option<Entity<InputState>>,
     /// A question to try against the knowledge folder.
     docs_question: Option<Entity<InputState>>,
     /// The answer to it, or why there is none, in Markdown.
@@ -211,6 +215,26 @@ impl CopilotSettingsState {
                 .masked(true)
                 .default_value(settings.webhook_url.clone())
         });
+        let shortcut_assist = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Default (Ctrl+Enter), e.g. Ctrl+Alt+Enter or off")
+                .default_value(settings.shortcuts.assist.clone())
+        });
+        let shortcut_toggle = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Default (Ctrl+\\), e.g. Ctrl+Alt+\\ or off")
+                .default_value(settings.shortcuts.toggle.clone())
+        });
+        let shortcut_ask = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Default (Ctrl+Shift+Enter) or off")
+                .default_value(settings.shortcuts.ask.clone())
+        });
+        let shortcut_catch_up = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Default (Ctrl+Shift+Backspace) or off")
+                .default_value(settings.shortcuts.catch_up.clone())
+        });
         let docs_question = cx.new(|cx| {
             InputState::new(window, cx).placeholder("e.g. What does the Team plan cost per seat?")
         });
@@ -232,6 +256,10 @@ impl CopilotSettingsState {
             user_name: Some(user_name),
             calendar: Some(calendar),
             webhook: Some(webhook),
+            shortcut_assist: Some(shortcut_assist),
+            shortcut_toggle: Some(shortcut_toggle),
+            shortcut_ask: Some(shortcut_ask),
+            shortcut_catch_up: Some(shortcut_catch_up),
             docs_question: Some(docs_question),
             docs_answer: None,
             docs_asking: false,
@@ -259,6 +287,10 @@ impl CopilotSettingsState {
             user_name: self.user_name.clone()?,
             calendar: self.calendar.clone()?,
             webhook: self.webhook.clone()?,
+            shortcut_assist: self.shortcut_assist.clone()?,
+            shortcut_toggle: self.shortcut_toggle.clone()?,
+            shortcut_ask: self.shortcut_ask.clone()?,
+            shortcut_catch_up: self.shortcut_catch_up.clone()?,
             docs_question: self.docs_question.clone()?,
             docs_answer: self.docs_answer.clone(),
             docs_asking: self.docs_asking,
@@ -286,6 +318,10 @@ pub(super) struct CopilotSectionModel {
     user_name: Entity<InputState>,
     calendar: Entity<InputState>,
     webhook: Entity<InputState>,
+    shortcut_assist: Entity<InputState>,
+    shortcut_toggle: Entity<InputState>,
+    shortcut_ask: Entity<InputState>,
+    shortcut_catch_up: Entity<InputState>,
     docs_question: Entity<InputState>,
     docs_answer: Option<String>,
     docs_asking: bool,
@@ -378,6 +414,10 @@ impl SettingsShell {
         let user_name = read(&self.copilot.user_name, cx);
         let calendar = read(&self.copilot.calendar, cx);
         let webhook = read(&self.copilot.webhook, cx);
+        let shortcut_assist = read(&self.copilot.shortcut_assist, cx);
+        let shortcut_toggle = read(&self.copilot.shortcut_toggle, cx);
+        let shortcut_ask = read(&self.copilot.shortcut_ask, cx);
+        let shortcut_catch_up = read(&self.copilot.shortcut_catch_up, cx);
         self.update_copilot(cx, |settings| {
             if let Some(cli) = leadlord_cli {
                 settings.leadlord_brain_cli = cli;
@@ -411,6 +451,18 @@ impl SettingsShell {
             }
             if let Some(webhook) = webhook {
                 settings.webhook_url = webhook;
+            }
+            if let Some(shortcut) = shortcut_assist {
+                settings.shortcuts.assist = shortcut;
+            }
+            if let Some(shortcut) = shortcut_toggle {
+                settings.shortcuts.toggle = shortcut;
+            }
+            if let Some(shortcut) = shortcut_ask {
+                settings.shortcuts.ask = shortcut;
+            }
+            if let Some(shortcut) = shortcut_catch_up {
+                settings.shortcuts.catch_up = shortcut;
             }
             if let Some(profile) = profile {
                 settings.profile = profile;
@@ -511,6 +563,10 @@ pub(super) fn section(
         user_name,
         calendar,
         webhook,
+        shortcut_assist,
+        shortcut_toggle,
+        shortcut_ask,
+        shortcut_catch_up,
         docs_question,
         docs_answer,
         docs_asking,
@@ -1094,6 +1150,44 @@ pub(super) fn section(
                     ),
             )
             .when_some(asked, |column, answer| column.child(answer));
+        let shortcuts_group =
+            advanced_group("copilot-settings-advanced-shortcuts", "Shortcuts", theme)
+                .child(input_save_row(
+                    "copilot-settings-shortcut-assist",
+                    "Ask AI shortcut",
+                    "Leave blank for Ctrl+Enter, set another chord, or type off to disable",
+                    &shortcut_assist,
+                    "copilot-settings-save-shortcut-assist",
+                    theme,
+                    cx,
+                ))
+                .child(input_save_row(
+                    "copilot-settings-shortcut-toggle",
+                    "Show or hide shortcut",
+                    "Leave blank for Ctrl+\\, set another chord, or type off to disable",
+                    &shortcut_toggle,
+                    "copilot-settings-save-shortcut-toggle",
+                    theme,
+                    cx,
+                ))
+                .child(input_save_row(
+                    "copilot-settings-shortcut-ask",
+                    "Type a question shortcut",
+                    "Leave blank for Ctrl+Shift+Enter, set another chord, or type off",
+                    &shortcut_ask,
+                    "copilot-settings-save-shortcut-ask",
+                    theme,
+                    cx,
+                ))
+                .child(input_save_row(
+                    "copilot-settings-shortcut-catch-up",
+                    "Catch me up shortcut",
+                    "Leave blank for Ctrl+Shift+Backspace, set another chord, or type off",
+                    &shortcut_catch_up,
+                    "copilot-settings-save-shortcut-catch-up",
+                    theme,
+                    cx,
+                ));
         v_flex()
             .w_full()
             .gap_4()
@@ -1101,6 +1195,7 @@ pub(super) fn section(
             .child(audio)
             .child(privacy)
             .child(connections)
+            .child(shortcuts_group)
             .child(documents)
     });
 

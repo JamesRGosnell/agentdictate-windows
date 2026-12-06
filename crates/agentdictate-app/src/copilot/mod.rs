@@ -962,7 +962,7 @@ pub fn run_copilot() -> anyhow::Result<()> {
 
     let (hotkeys, shortcuts) = {
         let sender = engine_sender.clone();
-        win::hotkeys::start(move |command| {
+        win::hotkeys::start(settings.shortcuts.clone(), move |command| {
             let _ = sender.send(EngineMsg::Hotkey(command));
         })
         .map_err(anyhow::Error::msg)?

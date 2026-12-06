@@ -1,0 +1,806 @@
+//! The meeting copilot: a floating control bar with a live assistance panel.
+
+mod answer;
+mod bar;
+mod panel;
+mod sheet;
+mod style;
+mod transcript;
+mod wrap_up;
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use agentdictate_core::{
+    AnswerStatus, CopilotAction, CopilotEvent, CopilotSettings, ListenState, RewriteStyle, Speaker,
+    format_offset,
+};
+use gpui::{
+    Context, Entity, IntoElement, KeyDownEvent, Render, ScrollHandle, Subscription, Window, div,
+    prelude::*, px,
+};
+use gpui_component::input::{InputEvent, InputState};
+
+use crate::copilot::{
+    AnswerCardModel, COPILOT_BAR_HEIGHT, COPILOT_PANEL_GAP, COPILOT_PANEL_HEIGHT,
+    COPILOT_TOP_MARGIN, COPILOT_WIDTH, CopilotEffect, CopilotViewModel, CopilotWindowHost,
+};
+use crate::prompter::Prompter;
+
+use style::{
+    FONT, LiveFit, MORPH, PILL_HEIGHT, PROMPTER_HEIGHT, SHADOW_MARGIN, ShapeTracker, TEXT,
+    apply_shape, color,
+};
+
+pub(super) use style::shortcut_text;
+
+/// The level under which the user is between words, not speaking.
+const VOICE_LEVEL: f32 = 0.27;
+/// The other side saying this much more makes a second press ask again.
+const NEW_WORDS: usize = 6;
+/// How long what they said before a line was asked for may take to be
+/// transcribed.
+const SETTLE: Duration = Duration::from_secs(2);
+/// A press this soon after a line appears is not about that line.
+const JUST_SHOWN: Duration = Duration::from_millis(800);
+/// How long the end button waits for its confirming second click.
+const END_CONFIRM: Duration = Duration::from_secs(4);
+const NOTICE_TTL: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Live,
+    Transcript,
+}
+
+pub type CopilotActionSink = Arc<dyn Fn(CopilotAction) + Send + Sync>;
+
+/// The line to say being followed on the bar.
+struct Prompting {
+    answer: u64,
+    prompter: Prompter,
+    shown: Instant,
+    advanced: Instant,
+    /// What the other side had said when the line was asked for.
+    them_words: usize,
+    /// A newer answer, which takes over once it has a line to show.
+    upcoming: Option<u64>,
+}
+
+pub struct CopilotWindow {
+    model: CopilotViewModel,
+    actions: CopilotActionSink,
+    host: Rc<dyn CopilotWindowHost>,
+    tab: Tab,
+    panel_open: bool,
+    /// The panel opened by itself for an alert and shows only that.
+    alert_alone: bool,
+    /// Send to Leadlord was clicked once and waits for a second click.
+    confirm_leadlord: bool,
+    prompting: Option<Prompting>,
+    /// When the bar began changing between its controls and a line.
+    morph: Option<Instant>,
+    /// How wide the bar is with its controls, measured before a line opened.
+    controls_width: f32,
+    settings_open: bool,
+    visible: bool,
+    typing: bool,
+    ask: Entity<InputState>,
+    /// The voice being named, from the transcript.
+    naming: Option<u8>,
+    name_input: Entity<InputState>,
+    /// What the user wants from this meeting.
+    goal: Entity<InputState>,
+    /// The brief was closed for this session.
+    brief_closed: bool,
+    body_scroll: ScrollHandle,
+    transcript_scroll: ScrollHandle,
+    expanded: HashSet<u64>,
+    window_size: Option<(f32, f32)>,
+    capture_excluded: bool,
+    notice_at: Option<Instant>,
+    shape: Rc<RefCell<ShapeTracker>>,
+    live_fit: Rc<Cell<LiveFit>>,
+    /// The end button was clicked once; a second click ends the meeting.
+    end_armed_at: Option<Instant>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl CopilotWindow {
+    pub fn new(
+        model: CopilotViewModel,
+        actions: CopilotActionSink,
+        host: Rc<dyn CopilotWindowHost>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let ask = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(
+                    "Ask anything, or type \u{201c}note: \u{2026}\u{201d} to keep something",
+                )
+                .clean_on_escape()
+        });
+        let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Their name"));
+        let goal = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("e.g. Get a second meeting, ask about budget")
+        });
+        let mut subscriptions = vec![cx.subscribe_in(
+            &ask,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let question = input.read(cx).value().trim().to_owned();
+                    if !question.is_empty() {
+                        input.update(cx, |input, cx| input.set_value("", window, cx));
+                        (this.actions)(CopilotAction::Ask(question));
+                        this.tab = Tab::Live;
+                        this.settings_open = false;
+                        this.panel_open = true;
+                        this.stop_typing(true, cx);
+                        cx.notify();
+                    }
+                }
+            },
+        )];
+        subscriptions.push(cx.subscribe_in(
+            &name_input,
+            window,
+            |this, input, event: &InputEvent, _, cx| {
+                if let (InputEvent::PressEnter { .. }, Some(voice)) = (event, this.naming) {
+                    let name = input.read(cx).value().to_string();
+                    this.name_voice(voice, &name, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.typing {
+                this.stop_typing(false, cx);
+                cx.notify();
+            }
+        }));
+        let capture_excluded = model.settings.hide_from_screen_share;
+        let mut view = Self {
+            model,
+            actions,
+            host,
+            tab: Tab::Live,
+            // The session starts as the bar alone so it covers as little of
+            // the meeting as possible; content opens the panel.
+            panel_open: false,
+            alert_alone: false,
+            confirm_leadlord: false,
+            prompting: None,
+            morph: None,
+            controls_width: COPILOT_WIDTH / 2.0,
+            settings_open: false,
+            visible: true,
+            typing: false,
+            ask,
+            naming: None,
+            name_input,
+            goal,
+            brief_closed: false,
+            body_scroll: ScrollHandle::new(),
+            transcript_scroll: ScrollHandle::new(),
+            expanded: HashSet::new(),
+            window_size: None,
+            capture_excluded,
+            notice_at: None,
+            shape: Rc::default(),
+            live_fit: Rc::default(),
+            end_armed_at: None,
+            _subscriptions: subscriptions,
+        };
+        view.load_text_settings(window, cx);
+        view.start_ticker(cx);
+        view
+    }
+
+    /// Redraws at a modest rate for meters, the timer, and status pulses.
+    fn start_ticker(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(prompting) = this.read_with(cx, |this, _| this.prompting.is_some()) else {
+                    return;
+                };
+                // The line to say moves with the voice, so it needs a finer
+                // beat than the meters.
+                cx.background_executor()
+                    .timer(Duration::from_millis(if prompting { 33 } else { 90 }))
+                    .await;
+                let Ok(animating) = this.update(cx, |this, cx| {
+                    this.follow_voice(cx);
+                    if this.notice_at.is_some_and(|at| at.elapsed() >= NOTICE_TTL) {
+                        this.notice_at = None;
+                        this.model.notice = None;
+                    }
+                    if this
+                        .end_armed_at
+                        .is_some_and(|at| at.elapsed() >= END_CONFIRM)
+                    {
+                        this.end_armed_at = None;
+                        cx.notify();
+                    }
+                    let animating = this.visible
+                        && (matches!(
+                            this.model.listen,
+                            ListenState::Listening | ListenState::Starting
+                        ) || this.model.answer_active()
+                            || this.prompting.is_some()
+                            || this.model.ending);
+                    if animating {
+                        cx.notify();
+                    }
+                    animating
+                }) else {
+                    return;
+                };
+                if !animating {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn load_text_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let goal = self.model.settings.meeting_goal.clone();
+        self.goal
+            .update(cx, |input, cx| input.set_value(goal, window, cx));
+    }
+
+    pub fn apply(&mut self, event: CopilotEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let had_notice = self.model.notice.clone();
+        let settings_event = matches!(event, CopilotEvent::Settings(_));
+        let answer_started = match &event {
+            CopilotEvent::AnswerStarted {
+                id,
+                spoken,
+                automatic,
+                ..
+            } => Some((*id, *spoken, *automatic)),
+            _ => None,
+        };
+        self.follow_words(&event);
+        let corrected = self.newest_corrected();
+        let quiet = matches!(event, CopilotEvent::NotesSaved { quiet: true, .. });
+        let ending = !quiet
+            && matches!(
+                event,
+                CopilotEvent::Ending | CopilotEvent::NotesSaved { .. }
+            );
+        let alert = matches!(event, CopilotEvent::Alert(_));
+        if answer_started.is_some()
+            && let Some(latest) = self.model.answers.last()
+            && (latest.status.is_active() || latest.instant_active)
+        {
+            // The answer being written keeps showing in full below the new
+            // one.
+            self.expanded.insert(latest.id);
+        }
+        match self.model.apply(event) {
+            CopilotEffect::None => {}
+            CopilotEffect::ToggleVisibility => self.set_visible(!self.visible, cx),
+            CopilotEffect::Show => self.set_visible(true, cx),
+            CopilotEffect::Assist => self.assist(cx),
+            CopilotEffect::FocusAsk => {
+                self.open_panel();
+                self.start_typing(window, cx);
+            }
+            CopilotEffect::ScrollTranscript => {
+                if self.tab == Tab::Transcript {
+                    self.transcript_scroll.scroll_to_bottom();
+                }
+            }
+            CopilotEffect::Exit => {
+                cx.quit();
+                return;
+            }
+        }
+        if let Some((id, spoken, automatic)) = answer_started {
+            // A line to say goes on the bar; only what the user is already
+            // reading in the panel, or asked to read, belongs there. Without
+            // the microphone the bar cannot follow them through it.
+            let reading = self.panel_open && !self.alert_alone && (automatic || self.typing);
+            if !spoken || reading || !self.model.settings.capture_microphone {
+                self.stop_prompting(cx);
+                self.open_panel();
+            } else if let Some(prompting) = &mut self.prompting
+                && !prompting.prompter.is_empty()
+            {
+                // The user may be in the middle of the line showing.
+                prompting.upcoming = Some(id);
+            } else {
+                self.start_prompting(id);
+            }
+        }
+        self.update_line();
+        if !corrected
+            && self.newest_corrected()
+            && self.prompting.is_none()
+            && !self.panel_open
+            && self.model.settings.capture_microphone
+        {
+            // They have said the line, and it was wrong.
+            if let Some(id) = self.model.answers.last().map(|answer| answer.id) {
+                self.start_prompting(id);
+                self.update_line();
+            }
+        }
+        if alert && self.prompting.is_none() {
+            self.show_alert(cx);
+        }
+        if quiet {
+            // The meeting was ended by hand: only a small bar says the notes
+            // are ready.
+            self.panel_open = false;
+            self.alert_alone = false;
+            self.settings_open = false;
+            self.tab = Tab::Live;
+            self.prompting = None;
+            self.stop_typing(false, cx);
+            self.set_visible(true, cx);
+        }
+        if ending {
+            // The wrap-up is shown even if the copilot was hidden or collapsed.
+            self.panel_open = true;
+            self.alert_alone = false;
+            self.settings_open = false;
+            self.tab = Tab::Live;
+            self.stop_typing(false, cx);
+            self.set_visible(true, cx);
+        }
+        if settings_event && !self.settings_open {
+            self.load_text_settings(window, cx);
+        }
+        if self.model.notice.is_some() && self.model.notice != had_notice {
+            self.notice_at = Some(Instant::now());
+        }
+        cx.notify();
+    }
+
+    fn newest_corrected(&self) -> bool {
+        self.model
+            .answers
+            .last()
+            .is_some_and(AnswerCardModel::is_corrected)
+    }
+
+    /// Shows the newest answer's line as written so far.
+    fn update_line(&mut self) {
+        let Some(answer) = self.model.answers.last() else {
+            return;
+        };
+        let (id, script, automatic) = (answer.id, answer.script(), answer.automatic);
+        let failed = matches!(answer.status, AnswerStatus::Failed(_));
+        let only_research = script.is_empty() && !answer.body.trim().is_empty();
+        let Some(prompting) = &mut self.prompting else {
+            return;
+        };
+        if only_research {
+            // Nothing was written to be said: this is for reading.
+            self.prompting = None;
+            self.open_panel();
+            return;
+        }
+        if prompting.upcoming == Some(id) && failed && automatic {
+            // Nobody asked for it; the line showing is still good.
+            prompting.upcoming = None;
+        } else if prompting.upcoming == Some(id) && (failed || !script.is_empty()) {
+            self.start_prompting(id);
+        }
+        if let Some(prompting) = &mut self.prompting
+            && prompting.answer == id
+        {
+            prompting.prompter.set_line(&script);
+        }
+    }
+
+    /// Opens the panel on its newest answer.
+    fn open_panel(&mut self) {
+        self.panel_open = true;
+        self.alert_alone = false;
+        self.settings_open = false;
+        self.tab = Tab::Live;
+        self.body_scroll.set_offset(gpui::point(px(0.), px(0.)));
+    }
+
+    /// An alert is worth interrupting for, hidden or collapsed, but not worth
+    /// the whole panel.
+    fn show_alert(&mut self, cx: &mut Context<Self>) {
+        let alone = !self.panel_open || self.alert_alone;
+        self.open_panel();
+        self.alert_alone = alone;
+        self.set_visible(true, cx);
+    }
+
+    fn close_alert(&mut self) {
+        self.model.alert = None;
+        if std::mem::take(&mut self.alert_alone) {
+            self.panel_open = false;
+        }
+    }
+
+    /// The assist shortcut: asks what to say or, pressed again while that
+    /// line still answers what they said, shows everything behind it.
+    fn assist(&mut self, cx: &mut Context<Self>) {
+        let shown = self.visible;
+        self.set_visible(true, cx);
+        let failed = self
+            .model
+            .latest_answer()
+            .is_some_and(|answer| matches!(answer.status, AnswerStatus::Failed(_)));
+        match &self.prompting {
+            // A line that appeared by itself under the user's finger is
+            // already what they were asking for.
+            Some(prompting) if shown && prompting.shown.elapsed() < JUST_SHOWN => {}
+            Some(prompting)
+                if shown
+                    && !failed
+                    && self.model.them_words() < prompting.them_words + NEW_WORDS =>
+            {
+                if prompting.upcoming.is_none() && !prompting.prompter.is_empty() {
+                    self.open_panel();
+                }
+            }
+            _ => self.act(CopilotAction::Assist),
+        }
+    }
+
+    fn start_prompting(&mut self, answer: u64) {
+        if self.prompting.is_none() {
+            if self.morph.is_none()
+                && let Some(bar) = self.shape.borrow().bar
+            {
+                self.controls_width = f32::from(bar.size.width) + 2.0;
+            }
+            self.morph = Some(Instant::now());
+        }
+        let asked = self
+            .model
+            .latest_answer()
+            .is_some_and(|answer| !answer.automatic);
+        if self.panel_open && asked {
+            // Asking for a line is the answer to the alert showing.
+            self.model.alert = None;
+        }
+        self.panel_open = false;
+        self.alert_alone = false;
+        self.settings_open = false;
+        self.prompting = Some(Prompting {
+            answer,
+            prompter: Prompter::new(&self.model.partial_me),
+            shown: Instant::now(),
+            advanced: Instant::now(),
+            them_words: self.model.them_words(),
+            upcoming: None,
+        });
+    }
+
+    fn stop_prompting(&mut self, cx: &mut Context<Self>) {
+        if self.prompting.take().is_some() {
+            self.morph = Some(Instant::now());
+            // An alert raised meanwhile waited for the line to be said.
+            if self.model.alert.is_some() {
+                self.show_alert(cx);
+            }
+        }
+    }
+
+    /// The phrase on the bar, while there is a line to say.
+    #[cfg(feature = "test-support")]
+    pub fn prompted(&self) -> Option<String> {
+        self.prompting
+            .as_ref()
+            .and_then(|prompting| prompting.prompter.cue())
+            .map(|cue| cue.phrase)
+    }
+
+    /// Moves the line to say along with the words just heard.
+    fn follow_words(&mut self, event: &CopilotEvent) {
+        let Some(Prompting { prompter, .. }) = &mut self.prompting else {
+            return;
+        };
+        match event {
+            CopilotEvent::PartialTranscript {
+                speaker: Speaker::Me,
+                text,
+            } => prompter.hear(text),
+            CopilotEvent::Transcript(line) => match line.speaker {
+                Speaker::Me => prompter.hear_line(&line.text),
+                Speaker::Them => prompter.hear_them(&line.text),
+            },
+            _ => {}
+        }
+    }
+
+    /// Moves the line to say along with the user's voice, and takes it away
+    /// once it has done its job.
+    fn follow_voice(&mut self, cx: &mut Context<Self>) {
+        let Some(prompting) = &mut self.prompting else {
+            return;
+        };
+        let speaking = self.model.speaking_me
+            && self
+                .model
+                .levels_me
+                .last()
+                .is_some_and(|level| *level >= VOICE_LEVEL);
+        let now = Instant::now();
+        let elapsed = now.duration_since(prompting.advanced).as_secs_f32();
+        prompting.advanced = now;
+        prompting.prompter.advance(elapsed, speaking);
+        if prompting.shown.elapsed() < SETTLE {
+            prompting.them_words = prompting.them_words.max(self.model.them_words());
+        }
+        let written = prompting.upcoming.is_none()
+            && self.model.answers.last().is_none_or(|answer| {
+                !answer.instant_active
+                    && (!answer.status.is_active() || !answer.script().is_empty())
+            });
+        if prompting.prompter.is_over(written) {
+            self.stop_prompting(cx);
+        }
+    }
+
+    /// Opens the settings sheet.
+    pub fn show_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        self.panel_open = true;
+        self.load_text_settings(window, cx);
+        cx.notify();
+    }
+
+    /// Switches the panel to the live transcript.
+    pub fn show_transcript(&mut self, cx: &mut Context<Self>) {
+        self.tab = Tab::Transcript;
+        self.settings_open = false;
+        self.panel_open = true;
+        cx.notify();
+    }
+
+    pub fn set_panel_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.panel_open = open;
+        cx.notify();
+    }
+
+    fn act(&self, action: CopilotAction) {
+        (self.actions)(action);
+    }
+
+    fn update_settings(&mut self, change: impl FnOnce(&mut CopilotSettings)) {
+        let mut settings = self.model.settings.clone();
+        change(&mut settings);
+        self.model.settings = settings.clone();
+        self.act(CopilotAction::UpdateSettings(Box::new(settings)));
+    }
+
+    fn save_text_settings(&mut self, cx: &mut Context<Self>) {
+        // The goal is the sheet's only text; the rest is edited in Settings.
+        let goal = self.goal.read(cx).value().trim().to_owned();
+        self.update_settings(|settings| settings.meeting_goal = goal);
+        self.model.notice = Some("Goal saved".into());
+        self.notice_at = Some(Instant::now());
+    }
+
+    fn panel_height(&self) -> f32 {
+        let insights = &self.model.insights;
+        let first_run = !self.model.settings.onboarded
+            && !self.settings_open
+            && self.tab == Tab::Live
+            && !self.model.ending
+            && self.model.notes_path.is_none()
+            && self.model.answers.is_empty()
+            && insights.topic.is_empty()
+            && insights.summary.is_empty()
+            && insights.question.is_none()
+            && insights.suggestions.is_empty();
+        if first_run {
+            220.0
+        } else if self.live_body_shown() {
+            self.live_fit.get().height().unwrap_or(COPILOT_PANEL_HEIGHT)
+        } else {
+            COPILOT_PANEL_HEIGHT
+        }
+    }
+
+    /// Whether the panel shows only live insights, which fit their content.
+    /// Answers get the full height from their first word, so the ask box does
+    /// not move while one streams in; settings, the transcript, and the
+    /// wrap-up keep full height too.
+    fn live_body_shown(&self) -> bool {
+        !self.settings_open
+            && self.tab == Tab::Live
+            && !self.model.ending
+            && self.model.notes_path.is_none()
+            && (self.model.answers.is_empty() || self.alert_alone)
+    }
+
+    /// Whether only the notes-ready bar is shown: the meeting was ended by
+    /// hand and the wrap-up has not been opened.
+    fn notes_ready_shown(&self) -> bool {
+        self.model.notes_quiet && self.model.notes_path.is_some() && !self.panel_open
+    }
+
+    fn desired_size(&self) -> (f32, f32) {
+        let height = COPILOT_TOP_MARGIN
+            + COPILOT_BAR_HEIGHT
+            + if self.panel_open {
+                COPILOT_PANEL_GAP + self.panel_height()
+            } else if self.prompting.is_some() || self.morph.is_some() {
+                PROMPTER_HEIGHT - PILL_HEIGHT
+            } else {
+                0.0
+            }
+            + SHADOW_MARGIN;
+        (COPILOT_WIDTH, height)
+    }
+
+    /// Host window calls run on a later turn of the event loop: Win32 sends
+    /// size and activation messages synchronously, and GPUI must not be
+    /// re-entered while it is rendering.
+    fn with_host(
+        &self,
+        cx: &mut Context<Self>,
+        call: impl FnOnce(&dyn CopilotWindowHost) + 'static,
+    ) {
+        let host = Rc::clone(&self.host);
+        cx.spawn(async move |_, _| call(host.as_ref())).detach();
+    }
+
+    fn sync_host(&mut self, cx: &mut Context<Self>) {
+        let size = self.desired_size();
+        if self.window_size != Some(size) {
+            self.window_size = Some(size);
+            self.with_host(cx, move |host| host.resize(size.0, size.1));
+        }
+        let excluded = self.model.settings.hide_from_screen_share;
+        if self.capture_excluded != excluded {
+            self.capture_excluded = excluded;
+            self.with_host(cx, move |host| host.set_capture_excluded(excluded));
+        }
+    }
+
+    fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if !visible && self.typing {
+            self.stop_typing(true, cx);
+        }
+        self.with_host(cx, move |host| host.set_visible(visible));
+    }
+
+    fn start_typing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible {
+            self.set_visible(true, cx);
+        }
+        if !self.typing {
+            self.typing = true;
+            self.with_host(cx, |host| host.begin_typing());
+        }
+        self.ask.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn start_settings_typing(&mut self, cx: &mut Context<Self>) {
+        if !self.typing {
+            self.typing = true;
+            self.with_host(cx, |host| host.begin_typing());
+        }
+    }
+
+    fn stop_typing(&mut self, restore_focus: bool, cx: &mut Context<Self>) {
+        if self.typing {
+            self.typing = false;
+            self.with_host(cx, move |host| host.end_typing(restore_focus));
+        }
+    }
+
+    fn rewrite(&mut self, id: u64, style: RewriteStyle, cx: &mut Context<Self>) {
+        if let Some(text) = self.model.begin_rewrite(id, style) {
+            self.act(CopilotAction::Rewrite { id, style, text });
+            cx.notify();
+        }
+    }
+
+    fn step_version(&mut self, id: u64, forward: bool, cx: &mut Context<Self>) {
+        if let Some(text) = self.model.step_version(id, forward) {
+            self.act(CopilotAction::KeepVersion { id, text });
+            cx.notify();
+        }
+    }
+
+    /// Opens the name editor for one of the other side's voices.
+    pub fn begin_naming(&mut self, voice: u8, window: &mut Window, cx: &mut Context<Self>) {
+        self.naming = Some(voice);
+        let current = self
+            .model
+            .speaker_names
+            .get(&voice)
+            .cloned()
+            .unwrap_or_default();
+        self.name_input.update(cx, |input, cx| {
+            input.set_value(current, window, cx);
+            input.focus(window, cx);
+        });
+        self.start_settings_typing(cx);
+        cx.notify();
+    }
+
+    /// Names a voice; an empty name returns it to "Them A".
+    fn name_voice(&mut self, voice: u8, name: &str, cx: &mut Context<Self>) {
+        self.model.name_speaker(voice, name);
+        self.act(CopilotAction::NameSpeaker {
+            voice,
+            name: name.trim().to_owned(),
+        });
+        self.naming = None;
+        self.stop_typing(true, cx);
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" {
+            if self.settings_open {
+                self.settings_open = false;
+            }
+            self.naming = None;
+            self.stop_typing(true, cx);
+            cx.notify();
+        }
+    }
+
+    fn elapsed_label(&self) -> String {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        format_offset(
+            now.saturating_sub(self.model.session_started_unix_ms)
+                .max(0) as u64,
+        )
+    }
+}
+
+impl Render for CopilotWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.panel_open {
+            // The panel shows the line with everything else.
+            self.prompting = None;
+            self.morph = None;
+        }
+        if self.morph.is_some_and(|morph| morph.elapsed() >= MORPH) {
+            self.morph = None;
+        }
+        self.sync_host(cx);
+        if !self.panel_open && self.shape.borrow().panel.is_some() {
+            self.shape.borrow_mut().panel = None;
+            apply_shape(&self.shape, &self.host, cx);
+        }
+        let bar = if self.notes_ready_shown() {
+            self.render_notes_ready(cx).into_any_element()
+        } else {
+            self.render_bar(window, cx).into_any_element()
+        };
+        let panel = self.panel_open.then(|| self.render_panel(window, cx));
+        div()
+            .id("copilot-root")
+            .size_full()
+            .font_family(FONT)
+            .text_color(color(TEXT))
+            .text_size(px(13.))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(bar)
+            .children(panel)
+    }
+}
