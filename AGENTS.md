@@ -18,11 +18,14 @@ before rebuilding. Preserve unrelated staged or working changes.
 
 On Windows, use `.\install.ps1 -NoStart`, then restart the installed daemon
 through Explorer: `explorer.exe "$env:LOCALAPPDATA\Programs\AgentDictate\agentdictated.exe"`.
-Without arguments it starts `agentdictated.exe --service` and exits. Do not start
-the service directly from an agent or terminal shell: those shells run inside a
-Windows job object, and the daemon is killed silently when the shell's session
-ends. Close the old Settings process before replacing its executable. The
-retained Linux installer is `./install.sh`.
+Without arguments it starts `agentdictated.exe --service` on `WinSta0\Default`
+(so agent shells running on hidden `exebox-*` desktops cannot strand the
+keyboard hook or tray icon) and exits. Do not start `agentdictated.exe --service`
+directly from an agent or terminal shell: those shells run inside a Windows job
+object, and the daemon is killed silently when the shell's session ends. Close
+the old Settings process before replacing its executable. You can also run
+`agentdictate restart` to cleanly stop any stranded daemon and respawn it on
+`WinSta0\Default`. The retained Linux installer is `./install.sh`.
 
 For documentation or instruction-only maintenance, verify the edited documents,
 references, and applicable command contracts. Rebuild, reinstall, and daemon restart

@@ -67,6 +67,10 @@ pub use startup::{
     DAEMON_SERVICE_NAME, SERVICE_ARGUMENT, START_SERVICE_ARGUMENT, bootstrap_daemon_service,
     sync_startup_command, sync_startup_with_systemctl,
 };
+#[cfg(windows)]
+pub use startup::{
+    clear_daemon_desktop, current_desktop_name, record_daemon_desktop, restart_daemon_service,
+};
 pub use system::{SystemDeliverer, SystemRecordingController};
 #[cfg(windows)]
 pub use tray::tray_notice_sink;

@@ -114,6 +114,7 @@ pub enum TrayAction {
     StartLiteral,
     OpenCopilot,
     OpenMeetingNotes,
+    RestartDaemon,
     Quit,
 }
 
@@ -239,6 +240,7 @@ unsafe extern "system" fn window_proc(
                     (5, "Meeting Copilot"),
                     (6, "Meeting notes"),
                     (0, ""),
+                    (7, "Restart AgentDictate"),
                     (4, "Quit AgentDictate"),
                 ] {
                     if id == 0 {
@@ -268,6 +270,7 @@ unsafe extern "system" fn window_proc(
                     4 => Some(TrayAction::Quit),
                     5 => Some(TrayAction::OpenCopilot),
                     6 => Some(TrayAction::OpenMeetingNotes),
+                    7 => Some(TrayAction::RestartDaemon),
                     _ => None,
                 };
             }
@@ -422,6 +425,20 @@ fn execute_tray_action(
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
+                    .spawn()?,
+            );
+            Ok(())
+        }
+        TrayAction::RestartDaemon => {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            drop(
+                Command::new(settings_executable)
+                    .arg("restart")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn()?,
             );
             Ok(())

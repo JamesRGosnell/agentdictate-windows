@@ -63,6 +63,28 @@ fn run(argument: Option<String>, paths: AppPaths) -> anyhow::Result<()> {
 }
 
 fn run_daemon(paths: AppPaths) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    let _desktop_guard = {
+        let desktop = agentdictate_app::current_desktop_name();
+        tracing::info!(?desktop, "native daemon starting");
+        if let Some(name) = desktop.as_deref()
+            && !name.eq_ignore_ascii_case("Default")
+        {
+            tracing::warn!(
+                desktop = %name,
+                "daemon started on a non-Default desktop; global shortcuts and the tray icon require WinSta0\\Default"
+            );
+        }
+        agentdictate_app::record_daemon_desktop(&paths.runtime);
+        struct DesktopMarkerGuard(std::path::PathBuf);
+        impl Drop for DesktopMarkerGuard {
+            fn drop(&mut self) {
+                agentdictate_app::clear_daemon_desktop(&self.0);
+            }
+        }
+        DesktopMarkerGuard(paths.runtime.clone())
+    };
+    #[cfg(not(windows))]
     tracing::info!("native daemon starting");
     let runtime = paths.runtime.clone();
     let server = IpcServer::bind(&paths.runtime)?;
