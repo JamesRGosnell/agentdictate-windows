@@ -194,6 +194,7 @@ impl SettingsShell {
     }
 
     pub(super) fn begin_shortcut_capture(&mut self, cx: &mut Context<Self>) {
+        self.copilot.clear_shortcut_capture();
         self.settings.shortcut_capture_active = true;
         self.settings.shortcut_capture_error = None;
         cx.notify();

@@ -765,6 +765,44 @@ impl CopilotShortcutConfig {
         key: CopilotShortcutKey::Backspace,
     };
 
+    /// Validates a single slot (`0=assist`, `1=toggle`, `2=ask`, `3=catch_up`)
+    /// against duplicate conflicts with the *effective* chords of the other slots
+    /// (treating any legacy invalid value on another slot as its built-in default
+    /// so users can always recover one slot at a time from the UI).
+    pub fn validate_slot(&self, slot_index: usize) -> Result<(), String> {
+        let entries = [
+            ("Ask AI", &self.assist, Self::DEFAULT_ASSIST),
+            ("Hide / show", &self.toggle, Self::DEFAULT_TOGGLE),
+            ("Focus question box", &self.ask, Self::DEFAULT_ASK),
+            ("Catch up", &self.catch_up, Self::DEFAULT_CATCH_UP),
+        ];
+        let (target_name, target_raw, target_default) = entries[slot_index];
+        let target_effective = match parse_copilot_shortcut(target_raw) {
+            Ok(ParsedCopilotShortcut::Default) => Some(target_default),
+            Ok(ParsedCopilotShortcut::Disabled) => None,
+            Ok(ParsedCopilotShortcut::Custom(chord)) => Some(chord),
+            Err(reason) => return Err(format!("{target_name}: {reason}")),
+        };
+        if let Some(chord) = target_effective {
+            for (index, (other_name, other_raw, other_default)) in entries.iter().enumerate() {
+                if index == slot_index {
+                    continue;
+                }
+                let other_effective = match parse_copilot_shortcut(other_raw) {
+                    Ok(ParsedCopilotShortcut::Disabled) => None,
+                    Ok(ParsedCopilotShortcut::Custom(other_chord)) => Some(other_chord),
+                    Ok(ParsedCopilotShortcut::Default) | Err(_) => Some(*other_default),
+                };
+                if other_effective == Some(chord) {
+                    return Err(format!(
+                        "{target_name} and {other_name} cannot use the same shortcut."
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Validates all four shortcut overrides and rejects duplicate chords.
     pub fn validate(&self) -> Result<(), String> {
         let entries = [
@@ -1223,5 +1261,19 @@ mod tests {
         };
         assert!(disabled.validate().is_ok());
         assert!(disabled.assist_labels().is_empty());
+
+        // Fixing one slot must succeed even when another slot holds a legacy invalid value.
+        let legacy_two_invalid = CopilotShortcutConfig {
+            assist: "Ctrl+K".into(),
+            toggle: "Alt+Q".into(),
+            ..CopilotShortcutConfig::default()
+        };
+        assert!(legacy_two_invalid.validate().is_err());
+        let fixed_one = CopilotShortcutConfig {
+            assist: String::new(),
+            toggle: "Alt+Q".into(),
+            ..CopilotShortcutConfig::default()
+        };
+        assert!(fixed_one.validate_slot(0).is_ok());
     }
 }

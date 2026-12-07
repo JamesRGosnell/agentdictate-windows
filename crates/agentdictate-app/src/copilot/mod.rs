@@ -337,7 +337,8 @@ pub fn install_copilot_settings_store() -> anyhow::Result<()> {
                         context.chars().count()
                     )
                 })
-                .map_err(|error| format!("{error:#}"))
+                // Use top-level error only so inner HTTP client messages never echo secret URLs.
+                .map_err(|error| error.to_string())
         }),
     });
     Ok(())

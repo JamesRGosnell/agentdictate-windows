@@ -1,9 +1,9 @@
 use std::{
-    io::{self, Read, Write},
+    io::{self, Read},
     os::fd::AsRawFd,
     os::unix::process::{CommandExt, ExitStatusExt},
     path::Path,
-    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
     sync::mpsc::Sender,
     time::{Duration, Instant},
 };
@@ -11,6 +11,7 @@ use std::{
 use super::{
     protocol::{OVERLAY_HELPER_ARGUMENT, OverlayHelperStatus, OverlayUpdate},
     supervisor::PresenterEvent,
+    writer::OverlayInputWriter,
 };
 
 const MAX_OVERLAY_STATUS_BYTES: usize = 64 * 1024;
@@ -134,7 +135,7 @@ fn wait_for_overlay_helper_status(output: &ChildStdout, deadline: Instant) -> Re
 
 pub(super) struct OverlayChild {
     child: Child,
-    input: Option<ChildStdin>,
+    input: Option<OverlayInputWriter>,
     generation: u64,
     ready: bool,
 }
@@ -213,9 +214,17 @@ impl OverlayChild {
             let _ = child.wait();
             return Err(error);
         }
+        let writer = match OverlayInputWriter::spawn(input) {
+            Ok(writer) => writer,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         Ok(Self {
             child,
-            input: Some(input),
+            input: Some(writer),
             generation,
             ready: false,
         })
@@ -236,35 +245,39 @@ impl OverlayChild {
     pub(super) fn send(&mut self, update: &OverlayUpdate) -> io::Result<()> {
         let input = self
             .input
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "overlay input is closed"))?;
-        serde_json::to_writer(&mut *input, update).map_err(io::Error::other)?;
-        input.write_all(b"\n")?;
-        input.flush()
+        let mut frame = serde_json::to_vec(update).map_err(io::Error::other)?;
+        frame.push(b'\n');
+        input.push_update(frame)
     }
 
     pub(super) fn send_waveform(
         &mut self,
         bins: &[f32; agentdictate_ui::WAVEFORM_SOURCE_BIN_COUNT],
     ) -> io::Result<()> {
-        let input = self
-            .input
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "overlay input is closed"))?;
+        let Some(input) = self.input.as_ref() else {
+            return Ok(());
+        };
         let message = super::protocol::OverlayWireMessage::Waveform {
             waveform: bins.to_vec(),
         };
-        serde_json::to_writer(&mut *input, &message).map_err(io::Error::other)?;
-        input.write_all(b"\n")?;
-        input.flush()
+        let mut frame = serde_json::to_vec(&message).map_err(io::Error::other)?;
+        frame.push(b'\n');
+        input.push_waveform(frame);
+        Ok(())
     }
 
     pub(super) fn finish(&mut self) {
-        drop(self.input.take());
+        if let Some(input) = self.input.take() {
+            input.finish();
+        }
     }
 
     pub(super) fn terminate(&mut self) {
-        drop(self.input.take());
+        if let Some(input) = self.input.take() {
+            input.abort();
+        }
         let _ = self.child.kill();
     }
 }

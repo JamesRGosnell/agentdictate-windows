@@ -250,9 +250,23 @@ struct ProcessHandle(HANDLE);
 
 impl ProcessHandle {
     fn open_for_wait(pid: u32) -> Option<Self> {
+        // Request PROCESS_TERMINATE alongside SYNCHRONIZE so restart can reap
+        // a wedged daemon that already released IPC instead of running two
+        // daemons competing for global hotkeys and the tray icon.
         // SAFETY: `OpenProcess` returns either NULL or a handle closed on Drop.
+        let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+        if !handle.is_null() {
+            return Some(Self(handle));
+        }
         let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
         (!handle.is_null()).then_some(Self(handle))
+    }
+
+    fn terminate(&self) {
+        // SAFETY: `self.0` is a valid process handle owned by this guard.
+        unsafe {
+            let _ = TerminateProcess(self.0, 1);
+        }
     }
 
     fn wait(&self, timeout: Duration) -> bool {
@@ -411,16 +425,19 @@ fn stop_running_daemon(
         );
     }
     // Give process teardown its own wait budget; if the IPC lock is already
-    // released and teardown is merely slow, warn and proceed so `restart`
-    // never strands the user without a running daemon.
+    // released and teardown is wedged, terminate the lingering process so it
+    // does not keep holding global hotkeys or the tray icon when the new
+    // daemon launches.
     if let Some(process) = old_process
         && !process.wait(exit_timeout)
     {
         tracing::warn!(
             pid = old_pid.unwrap_or_default(),
             wait_secs = exit_timeout.as_secs(),
-            "old AgentDictate daemon released IPC but is still tearing down; launching replacement"
+            "old AgentDictate daemon released IPC but is still tearing down; terminating it before launching replacement"
         );
+        process.terminate();
+        let _ = process.wait(Duration::from_millis(500));
     }
     Ok(())
 }

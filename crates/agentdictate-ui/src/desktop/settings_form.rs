@@ -402,7 +402,10 @@ macro_rules! define_settings_form {
                         if shell.settings.shortcut_capture_active {
                             shell.capture_shortcut(&event.keystroke, cx);
                             cx.stop_propagation();
-                        } else if shell.copilot.is_capturing_shortcut() {
+                        } else if shell.copilot.is_capturing_shortcut()
+                            && shell.model.active_route == crate::Route::Settings
+                            && shell.settings.tab == super::settings_page::SettingsTab::Copilot
+                        {
                             shell.capture_copilot_shortcut(&event.keystroke, cx);
                             cx.stop_propagation();
                         }

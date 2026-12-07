@@ -124,6 +124,15 @@ impl CopilotShortcutSlot {
         }
     }
 
+    const fn slot_index(self) -> usize {
+        match self {
+            Self::Assist => 0,
+            Self::Toggle => 1,
+            Self::Ask => 2,
+            Self::CatchUp => 3,
+        }
+    }
+
     const fn slug(self) -> &'static str {
         match self {
             Self::Assist => "assist",
@@ -230,6 +239,7 @@ impl CopilotSettingsState {
         let mcp_url = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://\u{2026} or http://127.0.0.1:\u{2026}/mcp")
+                .masked(true)
                 .default_value(settings.mcp_brain.url.clone())
         });
         let mcp_token = cx.new(|cx| {
@@ -300,6 +310,11 @@ impl CopilotSettingsState {
 
     pub(super) const fn is_capturing_shortcut(&self) -> bool {
         self.capturing_shortcut.is_some()
+    }
+
+    pub(super) fn clear_shortcut_capture(&mut self) {
+        self.capturing_shortcut = None;
+        self.shortcut_capture_error = None;
     }
 
     pub(super) fn model(&self) -> Option<CopilotSectionModel> {
@@ -520,7 +535,7 @@ impl SettingsShell {
         };
         let mut candidate = current.shortcuts.clone();
         slot.set(&mut candidate, value.clone());
-        if let Err(error) = candidate.validate() {
+        if let Err(error) = candidate.validate_slot(slot.slot_index()) {
             self.copilot.shortcut_capture_error = Some(error.clone());
             self.copilot.feedback = Some(error);
             cx.notify();
@@ -568,6 +583,7 @@ impl SettingsShell {
         let Some(settings) = self.copilot.settings.clone() else {
             return;
         };
+        let tested_source = settings.brain_source;
         self.copilot.brain_testing = true;
         self.copilot.brain_test_result = None;
         cx.notify();
@@ -578,7 +594,14 @@ impl SettingsShell {
                 shell
                     .update(cx, |shell, cx| {
                         shell.copilot.brain_testing = false;
-                        shell.copilot.brain_test_result = Some(result);
+                        if shell
+                            .copilot
+                            .settings
+                            .as_ref()
+                            .is_some_and(|s| s.brain_source == tested_source)
+                        {
+                            shell.copilot.brain_test_result = Some(result);
+                        }
                         cx.notify();
                     })
                     .ok();
@@ -1911,15 +1934,18 @@ fn copilot_shortcut_row(
     cx: &mut Context<SettingsShell>,
 ) -> gpui::Div {
     let raw = slot.current(config).trim();
+    let parsed = agentdictate_core::parse_copilot_shortcut(raw);
     let is_default = raw.is_empty();
     let is_disabled = matches!(
-        agentdictate_core::parse_copilot_shortcut(raw),
+        parsed,
         Ok(agentdictate_core::ParsedCopilotShortcut::Disabled)
     );
     let badge = if is_default {
         format!("{} (default)", slot.default_display())
     } else if is_disabled {
         "Off".to_owned()
+    } else if parsed.is_err() {
+        format!("{raw} (invalid \u{2014} using default)")
     } else {
         raw.to_owned()
     };

@@ -3,6 +3,7 @@ mod child;
 mod helper;
 mod protocol;
 mod supervisor;
+mod writer;
 
 pub use helper::is_overlay_helper_argument;
 #[cfg(feature = "desktop")]

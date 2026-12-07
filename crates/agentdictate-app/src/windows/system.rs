@@ -717,15 +717,27 @@ fn start_capture(
             runtime.clone(),
         ) {
             Ok(capture) => {
+                let ready_slot = Arc::new(Mutex::new(Some(attempt_ready)));
+                let worker_slot = Arc::clone(&ready_slot);
                 let forward_ready = ready.clone();
-                std::thread::Builder::new()
+                if let Err(error) = std::thread::Builder::new()
                     .name("agentdictate-ready-forward".into())
                     .spawn(move || {
-                        if let Ok(outcome) = attempt_ready.recv() {
+                        if let Some(rx) = worker_slot.lock().ok().and_then(|mut s| s.take())
+                            && let Ok(outcome) = rx.recv()
+                        {
                             let _ = forward_ready.try_send(outcome);
                         }
                     })
-                    .ok();
+                {
+                    tracing::warn!(%error, "could not spawn ready forwarder; forwarding inline");
+                    if let Some(rx) = ready_slot.lock().ok().and_then(|mut s| s.take()) {
+                        let _ = ready.try_send(
+                            rx.recv_timeout(Duration::from_secs(2))
+                                .unwrap_or_else(|e| Err(ExternalError::new(e.to_string()))),
+                        );
+                    }
+                }
                 return Ok(capture);
             }
             Err(error) => {

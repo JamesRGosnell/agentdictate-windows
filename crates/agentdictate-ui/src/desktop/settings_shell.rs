@@ -341,6 +341,9 @@ impl SettingsShell {
     ) {
         if self.settings.tab != tab {
             self.settings.tab = tab;
+            self.copilot.clear_shortcut_capture();
+            self.settings.shortcut_capture_active = false;
+            self.settings.shortcut_capture_error = None;
             self.routes
                 .entry(Route::Settings)
                 .scroll
@@ -370,6 +373,9 @@ impl SettingsShell {
             self.emit_workspace_action(WorkspaceAction::RefreshMeetings, cx);
         }
         self.routes.pending_destructive_action = None;
+        self.copilot.clear_shortcut_capture();
+        self.settings.shortcut_capture_active = false;
+        self.settings.shortcut_capture_error = None;
         self.clear_route_feedback_for(previous_route);
         self.settings_commands.api_key_feedback = None;
         if close_overlay_sidebar {

@@ -433,16 +433,26 @@ impl WorkspaceClient {
                     .collect()
             };
             let mut latest = None;
+            let mut last_rejection = None;
             for job_id in ids {
                 let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-                latest =
-                    Some(self.send_workspace_command(ClientCommand::delete_recovery(
-                        request_id, job_id,
-                    ))?);
+                match self
+                    .send_workspace_command(ClientCommand::delete_recovery(request_id, job_id))
+                {
+                    Ok(view) => latest = Some(view),
+                    Err(error @ WorkspaceError::CommandRejected { .. }) => {
+                        tracing::warn!(%job_id, %error, "skipping recovery item during clear all");
+                        last_rejection = Some(error);
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             return match latest {
                 Some(view) => Ok(view),
-                None => self.refresh(),
+                None => match last_rejection {
+                    Some(error) => Err(error),
+                    None => self.refresh(),
+                },
             };
         }
 
