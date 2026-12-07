@@ -6,6 +6,16 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const OVERLAY_HELPER_ARGUMENT: &str = "--overlay-helper";
 
+/// Wire message sent from the daemon supervisor to the transient overlay helper
+/// over stdin. Untagged so `OverlayUpdate` keeps its exact wire format while
+/// 60 Hz waveform frames stay compact and separate from state transitions.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(super) enum OverlayWireMessage {
+    Waveform { waveform: Vec<f32> },
+    Update(OverlayUpdate),
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum OverlayHelperStatus {

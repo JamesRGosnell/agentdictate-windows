@@ -10,10 +10,10 @@ use std::{
 #[cfg(feature = "desktop")]
 use agentdictate_linux::overlay_placement::OverlayPlacementWatcher;
 #[cfg(feature = "desktop")]
-use agentdictate_ui::run_recording_overlay;
+use agentdictate_ui::{OverlayInput, run_recording_overlay};
 
 #[cfg(feature = "desktop")]
-use super::protocol::{OverlayHelperStatus, OverlayUpdate};
+use super::protocol::{OverlayHelperStatus, OverlayWireMessage};
 
 pub fn is_overlay_helper_argument(argument: Option<&str>) -> bool {
     argument == Some(OVERLAY_HELPER_ARGUMENT)
@@ -29,16 +29,16 @@ pub fn run_overlay_helper() -> anyhow::Result<()> {
         })?;
         anyhow::bail!(message);
     }
-    let (sender, receiver) = std::sync::mpsc::channel();
+    let (sender, receiver) = std::sync::mpsc::channel::<OverlayInput>();
     std::thread::Builder::new()
         .name("agentdictate-overlay-input".into())
         .spawn(move || {
             let input = std::io::stdin();
             let mut last_phase = None;
             for line in BufReader::new(input).lines() {
-                let update = match line {
-                    Ok(line) => match serde_json::from_str::<OverlayUpdate>(&line) {
-                        Ok(update) => update,
+                let message = match line {
+                    Ok(line) => match serde_json::from_str::<OverlayWireMessage>(&line) {
+                        Ok(message) => message,
                         Err(error) => {
                             tracing::error!(%error, "invalid overlay snapshot");
                             return;
@@ -49,18 +49,40 @@ pub fn run_overlay_helper() -> anyhow::Result<()> {
                         return;
                     }
                 };
-                if last_phase != Some(update.workflow.phase) {
-                    tracing::info!(phase = ?update.workflow.phase, "recording overlay workflow changed");
-                    last_phase = Some(update.workflow.phase);
-                }
-                if sender.send(update.presentation()).is_err() {
-                    return;
+                match message {
+                    OverlayWireMessage::Update(update) => {
+                        if last_phase != Some(update.workflow.phase) {
+                            tracing::info!(
+                                phase = ?update.workflow.phase,
+                                "recording overlay workflow changed"
+                            );
+                            last_phase = Some(update.workflow.phase);
+                        }
+                        if sender
+                            .send(OverlayInput::Presentation(update.presentation()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    OverlayWireMessage::Waveform { waveform } => {
+                        let mut bins = [0.0; agentdictate_ui::WAVEFORM_SOURCE_BIN_COUNT];
+                        let len = bins.len().min(waveform.len());
+                        bins[..len].copy_from_slice(&waveform[..len]);
+                        if sender.send(OverlayInput::Waveform(bins)).is_err() {
+                            return;
+                        }
+                    }
                 }
             }
         })?;
-    let initial = receiver
-        .recv()
-        .map_err(|_| anyhow::anyhow!("overlay helper received no initial update"))?;
+    let initial = loop {
+        match receiver.recv() {
+            Ok(OverlayInput::Presentation(presentation)) => break presentation,
+            Ok(OverlayInput::Waveform(_)) => continue,
+            Err(_) => anyhow::bail!("overlay helper received no initial update"),
+        }
+    };
     let placement = Rc::new(RefCell::new(None));
     let placement_owner = Rc::clone(&placement);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

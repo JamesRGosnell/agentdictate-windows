@@ -12,7 +12,7 @@ use std::{
 };
 
 use agentdictate_runtime::{DeliveryGate, DeliveryGateError};
-use agentdictate_ui::{OVERLAY_NOTICE_HOLD, OverlayState};
+use agentdictate_ui::{OVERLAY_NOTICE_HOLD, OverlayState, WAVEFORM_SOURCE_BIN_COUNT};
 use thiserror::Error;
 
 use super::{
@@ -437,6 +437,12 @@ impl OverlayController {
         let _ = self.commands.send(OverlayCommand::Update(update));
     }
 
+    /// Streams live 60 Hz waveform bins to the running overlay helper without
+    /// spawning a helper or polling the WAV file on disk.
+    pub fn send_waveform(&self, bins: [f32; WAVEFORM_SOURCE_BIN_COUNT]) {
+        let _ = self.commands.send(OverlayCommand::Waveform(bins));
+    }
+
     /// Closes the overlay before a paste and returns once the paste is safe.
     /// Where the overlay cannot take focus (Windows) that is at once: the
     /// fade-out overlaps the paste, and a watchdog kills a helper that has not
@@ -533,6 +539,7 @@ impl DeliveryGate for OverlayController {
 
 pub(super) enum OverlayCommand {
     Update(OverlayUpdate),
+    Waveform([f32; WAVEFORM_SOURCE_BIN_COUNT]),
     Dismiss {
         reply: SyncSender<Result<(), OverlayTeardownError>>,
     },
@@ -581,6 +588,7 @@ pub fn overlay_update_recorder() -> (OverlayController, Receiver<OverlayUpdate>)
                 OverlayCommand::Update(update) => {
                     let _ = updates.send(update);
                 }
+                OverlayCommand::Waveform(_) => {}
                 OverlayCommand::Dismiss { reply } => {
                     let _ = reply.send(Ok(()));
                 }
@@ -740,8 +748,24 @@ impl<'a> OverlaySupervisor<'a> {
     fn handle_command(&mut self, command: OverlayCommand) {
         match command {
             OverlayCommand::Update(update) => self.handle_update(update),
+            OverlayCommand::Waveform(bins) => self.handle_waveform(bins),
             OverlayCommand::Dismiss { reply } => self.dismiss_and_wait(reply),
             OverlayCommand::ForceDismiss => self.force_dismissal(),
+        }
+    }
+
+    fn handle_waveform(&mut self, bins: [f32; WAVEFORM_SOURCE_BIN_COUNT]) {
+        if !self
+            .last_visible_update
+            .as_ref()
+            .is_some_and(|update| update.state() == OverlayState::Recording)
+        {
+            return;
+        }
+        if let Some(child) = self.helper.as_mut()
+            && child.is_ready()
+        {
+            let _ = child.send_waveform(&bins);
         }
     }
 

@@ -181,7 +181,7 @@ type OverlayWindowId = u32;
 
 pub fn run_recording_overlay(
     initial: OverlayPresentation,
-    snapshots: Receiver<OverlayPresentation>,
+    snapshots: Receiver<crate::OverlayInput>,
     on_created: impl FnOnce(OverlayWindowId, f32) + 'static,
     on_frame_submitted: impl FnOnce() + 'static,
 ) {
@@ -269,14 +269,24 @@ pub fn run_recording_overlay(
             }
 
             cx.spawn(async move |cx| {
-                while let Some(presentation) = receiver.next().await {
-                    if !presentation.state().is_visible() {
-                        break;
+                while let Some(input) = receiver.next().await {
+                    match input {
+                        crate::OverlayInput::Presentation(presentation) => {
+                            if !presentation.state().is_visible() {
+                                break;
+                            }
+                            let _ = overlay_window.update(cx, |overlay, _, cx| {
+                                overlay.set_presentation(presentation);
+                                cx.notify();
+                            });
+                        }
+                        crate::OverlayInput::Waveform(bins) => {
+                            let _ = overlay_window.update(cx, |overlay, _, cx| {
+                                overlay.push_waveform(bins);
+                                cx.notify();
+                            });
+                        }
                     }
-                    let _ = overlay_window.update(cx, |overlay, _, cx| {
-                        overlay.set_presentation(presentation);
-                        cx.notify();
-                    });
                 }
                 // Fade before destroying: an instant destroy of the dark card
                 // beside the taskbar reads as a flash at paste time. A

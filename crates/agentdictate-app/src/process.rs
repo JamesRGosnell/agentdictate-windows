@@ -147,6 +147,15 @@ impl AgentProcess {
     }
 
     pub fn set_overlay_controller(&mut self, controller: OverlayController) {
+        #[cfg(windows)]
+        {
+            let overlay = controller.clone();
+            self.daemon
+                .recorder_mut()
+                .set_waveform_sink(Arc::new(move |bins| {
+                    overlay.send_waveform(bins);
+                }));
+        }
         self.daemon.set_overlay_controller(controller);
     }
 

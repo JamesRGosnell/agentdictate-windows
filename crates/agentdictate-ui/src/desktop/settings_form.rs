@@ -402,6 +402,9 @@ macro_rules! define_settings_form {
                         if shell.settings.shortcut_capture_active {
                             shell.capture_shortcut(&event.keystroke, cx);
                             cx.stop_propagation();
+                        } else if shell.copilot.is_capturing_shortcut() {
+                            shell.capture_copilot_shortcut(&event.keystroke, cx);
+                            cx.stop_propagation();
                         }
                     }));
                 )*

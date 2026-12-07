@@ -419,6 +419,32 @@ impl WorkspaceClient {
             state.period = period;
             return Ok(Self::project(&state));
         }
+        if matches!(action, WorkspaceAction::ClearRecoveries) {
+            let ids: Vec<JobId> = {
+                let state = self
+                    .state
+                    .lock()
+                    .map_err(|_| WorkspaceError::StateUnavailable)?;
+                state
+                    .snapshot
+                    .recoveries
+                    .iter()
+                    .map(|item| item.job_id)
+                    .collect()
+            };
+            let mut latest = None;
+            for job_id in ids {
+                let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+                latest =
+                    Some(self.send_workspace_command(ClientCommand::delete_recovery(
+                        request_id, job_id,
+                    ))?);
+            }
+            return match latest {
+                Some(view) => Ok(view),
+                None => self.refresh(),
+            };
+        }
 
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let command = match action {
@@ -494,6 +520,7 @@ impl WorkspaceClient {
                 ClientCommand::delete_replacement(request_id, id)
             }
             WorkspaceAction::SelectUsagePeriod(_)
+            | WorkspaceAction::ClearRecoveries
             | WorkspaceAction::OpenCopilot
             | WorkspaceAction::RefreshMeetings
             | WorkspaceAction::OpenMeeting { .. }

@@ -243,6 +243,22 @@ impl OverlayChild {
         input.flush()
     }
 
+    pub(super) fn send_waveform(
+        &mut self,
+        bins: &[f32; agentdictate_ui::WAVEFORM_SOURCE_BIN_COUNT],
+    ) -> io::Result<()> {
+        let input = self
+            .input
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "overlay input is closed"))?;
+        let message = super::protocol::OverlayWireMessage::Waveform {
+            waveform: bins.to_vec(),
+        };
+        serde_json::to_writer(&mut *input, &message).map_err(io::Error::other)?;
+        input.write_all(b"\n")?;
+        input.flush()
+    }
+
     pub(super) fn finish(&mut self) {
         drop(self.input.take());
     }

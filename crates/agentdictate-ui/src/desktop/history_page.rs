@@ -63,6 +63,13 @@ pub(super) fn surface(
             )
         })
         .when(has_recoveries, |page| {
+            let clear_action = WorkspaceAction::ClearRecoveries;
+            let clear_pending = pending_destructive_action.as_ref() == Some(&clear_action);
+            let clear_selector = if clear_pending {
+                "confirm-history-clear-recoveries".to_owned()
+            } else {
+                clear_action.selector()
+            };
             page.child(
                 v_flex()
                     .w_full()
@@ -77,11 +84,34 @@ pub(super) fn surface(
                             theme,
                         )
                         .child(
-                            gpui::div()
+                            h_flex()
                                 .flex_none()
-                                .text_xs()
-                                .text_color(gpui_color(theme.text_muted))
-                                .child("Audio stays available until resolved"),
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    gpui::div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(gpui_color(theme.text_muted))
+                                        .child("Audio stays available until resolved"),
+                                )
+                                .child(
+                                    action_button(SharedString::from(clear_selector.clone()))
+                                        .debug_selector(move || clear_selector)
+                                        .small()
+                                        .label(if clear_pending {
+                                            "Confirm clear all"
+                                        } else {
+                                            "Clear all"
+                                        })
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.request_destructive_action(
+                                                WorkspaceAction::ClearRecoveries,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                     )
                     .children(recovery_items.into_iter().map(|item| {

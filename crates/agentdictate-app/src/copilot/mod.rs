@@ -325,6 +325,20 @@ pub fn install_copilot_settings_store() -> anyhow::Result<()> {
                 ask::Source::Documents,
             )
         }),
+        test_brain: std::sync::Arc::new(|settings| {
+            if settings.brain_source == agentdictate_core::BrainSource::None {
+                return Err("Select a brain first.".to_owned());
+            }
+            brain::context(settings, "")
+                .map(|context| {
+                    format!(
+                        "{} connected ({} context characters; source text withheld).",
+                        settings.brain_source.label(),
+                        context.chars().count()
+                    )
+                })
+                .map_err(|error| format!("{error:#}"))
+        }),
     });
     Ok(())
 }

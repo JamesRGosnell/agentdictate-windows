@@ -216,6 +216,48 @@ impl Drop for CopilotHotkeys {
     }
 }
 
+/// Returns whether `Ctrl+Alt+<key>` (without `Win`) types a printable character
+/// via AltGr on `layout` (for example `AltGr+2` = `@` on Canadian French),
+/// which a global `RegisterHotKey` would otherwise hijack across every app.
+fn collides_with_altgr_typing(modifiers: HOT_KEY_MODIFIERS, key: VIRTUAL_KEY, layout: HKL) -> bool {
+    if (modifiers & (MOD_CONTROL | MOD_ALT)) != (MOD_CONTROL | MOD_ALT)
+        || (modifiers & MOD_WIN) != 0
+    {
+        return false;
+    }
+    let mut state = [0u8; 256];
+    state[VK_CONTROL as usize] = 0x80;
+    state[VK_MENU as usize] = 0x80;
+    if (modifiers & MOD_SHIFT) != 0 {
+        state[VK_SHIFT as usize] = 0x80;
+    }
+    let mut buffer = [0u16; 8];
+    // Flag bit 2 (`0x0004`, `TOUNICODE_NO_STATE_CHANGE` on Win10 1607+) avoids
+    // mutating dead-key state while probing.
+    let written = unsafe {
+        let scan = MapVirtualKeyExW(u32::from(key), MAPVK_VK_TO_VSC, layout);
+        ToUnicodeEx(
+            u32::from(key),
+            scan,
+            state.as_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len() as i32,
+            0x0004,
+            layout,
+        )
+    };
+    if written < 0 {
+        // Dead key produced by AltGr (e.g. accent): still blocks typing.
+        return true;
+    }
+    if written > 0 {
+        return buffer[..written as usize]
+            .iter()
+            .any(|&unit| unit >= 0x20 && unit != 0x7F);
+    }
+    false
+}
+
 /// Registers the copilot shortcuts (honoring optional user overrides) and
 /// reports which ones are active.
 pub(crate) fn start(
@@ -251,37 +293,10 @@ pub(crate) fn start(
                     &CATCH_UP[..],
                 ),
             ];
+            let mut needs_default: Vec<(i32, &[Candidate])> = Vec::new();
+            // Pass 1: register every user-configured custom chord first so a
+            // default fallback for another action can never steal it.
             for (id, override_spec, defaults) in specs {
-                let mut record =
-                    |labels: Vec<String>, key: Key, modifiers: HOT_KEY_MODIFIERS| {
-                        if key == Key::Backslash {
-                            backslash_bindings.push((id, modifiers));
-                        }
-                        match id {
-                            1 => shortcuts.assist = labels,
-                            TOGGLE_ID => shortcuts.toggle = labels,
-                            CATCH_UP_ID => shortcuts.catch_up = labels,
-                            _ => shortcuts.ask = labels,
-                        }
-                    };
-                let mut try_defaults = || {
-                    for candidate in defaults {
-                        let resolved = resolve(candidate.modifiers, candidate.key, layout);
-                        if register(id, resolved) {
-                            let glyph = candidate.labels.last().copied().unwrap_or_default();
-                            record(
-                                key_labels(resolved.0, glyph),
-                                candidate.key,
-                                candidate.modifiers,
-                            );
-                            break;
-                        }
-                        tracing::warn!(
-                            id,
-                            "copilot shortcut is already in use; trying fallback"
-                        );
-                    }
-                };
                 match override_spec {
                     ShortcutOverride::Disabled => continue,
                     ShortcutOverride::Custom {
@@ -290,17 +305,56 @@ pub(crate) fn start(
                         glyph,
                     } => {
                         let resolved = resolve(modifiers, key, layout);
-                        if register(id, resolved) {
-                            record(key_labels(resolved.0, &glyph), key, modifiers);
+                        if collides_with_altgr_typing(resolved.0, resolved.1, layout) {
+                            tracing::warn!(
+                                id,
+                                "configured Ctrl+Alt shortcut collides with AltGr typing on this keyboard layout; using built-in defaults"
+                            );
+                            needs_default.push((id, defaults));
+                        } else if register(id, resolved) {
+                            if key == Key::Backslash {
+                                backslash_bindings.push((id, modifiers));
+                            }
+                            let labels = key_labels(resolved.0, &glyph);
+                            match id {
+                                1 => shortcuts.assist = labels,
+                                TOGGLE_ID => shortcuts.toggle = labels,
+                                CATCH_UP_ID => shortcuts.catch_up = labels,
+                                _ => shortcuts.ask = labels,
+                            }
                         } else {
                             tracing::warn!(
                                 id,
                                 "configured copilot shortcut is already in use; trying built-in defaults"
                             );
-                            try_defaults();
+                            needs_default.push((id, defaults));
                         }
                     }
-                    ShortcutOverride::Default => try_defaults(),
+                    ShortcutOverride::Default => needs_default.push((id, defaults)),
+                }
+            }
+            // Pass 2: register defaults and fallbacks for remaining actions.
+            for (id, defaults) in needs_default {
+                for candidate in defaults {
+                    let resolved = resolve(candidate.modifiers, candidate.key, layout);
+                    if register(id, resolved) {
+                        if candidate.key == Key::Backslash {
+                            backslash_bindings.push((id, candidate.modifiers));
+                        }
+                        let glyph = candidate.labels.last().copied().unwrap_or_default();
+                        let labels = key_labels(resolved.0, glyph);
+                        match id {
+                            1 => shortcuts.assist = labels,
+                            TOGGLE_ID => shortcuts.toggle = labels,
+                            CATCH_UP_ID => shortcuts.catch_up = labels,
+                            _ => shortcuts.ask = labels,
+                        }
+                        break;
+                    }
+                    tracing::warn!(
+                        id,
+                        "copilot shortcut is already in use; trying fallback"
+                    );
                 }
             }
             let _ = ready.send((GetCurrentThreadId(), shortcuts));

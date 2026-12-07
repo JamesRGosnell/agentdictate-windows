@@ -28,15 +28,33 @@ const MCP_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MCP_HTTP_TOTAL_TIMEOUT: Duration = Duration::from_secs(6);
 const MCP_HTTP_DELETE_TIMEOUT: Duration = Duration::from_millis(300);
 const MCP_SHUTDOWN_GRACE: Duration = Duration::from_millis(100);
-/// Environment variables stripped from stdio MCP children so personal/company
-/// HQ tokens never leak to third-party MCP servers unless explicitly configured.
-const STRIPPED_STDIO_ENV_VARS: [&str; 6] = [
-    "BWS_ACCESS_TOKEN",
-    "HQ_CONVEX_URL",
-    "LEADLORD_HQ_CONVEX_WRITE_SECRET",
-    "LEADLORD_HQ_CLI_ISOLATED_ENV",
-    "LEADLORD_BOTLORD_RUNNER_SECRET",
-    "LEADLORD_BOTLORD_WORK_ATTEMPT",
+/// Safe base environment variables inherited by stdio MCP children. Using an
+/// explicit allowlist keeps unrelated secrets (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+/// `GITHUB_TOKEN`, `BWS_ACCESS_TOKEN`, etc.) out of third-party MCP processes
+/// unless explicitly configured in `McpBrainSettings::env`.
+const ALLOWED_STDIO_BASE_ENV_VARS: [&str; 22] = [
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "NODE_PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
 ];
 
 trait McpRpcClient: Send {
@@ -223,39 +241,66 @@ fn fallback_title(hit: &KnowledgeHit) -> String {
     }
 }
 
-/// Resolves bare commands like `npx` against `PATH` and `PATHEXT` on Windows
-/// so `.cmd`/`.bat` shims work through Rust's `Command` batch launcher.
-fn resolve_stdio_program(program: &str) -> OsString {
+/// Resolves commands like `npx` or `python3.11` against `PATH` and executable
+/// extensions (`.COM`/`.EXE`/`.BAT`/`.CMD`) on Windows so `.cmd`/`.bat` shims
+/// launch cleanly through Rust's `Command`.
+fn resolve_stdio_program(program: &str, custom_path: Option<&str>) -> OsString {
     #[cfg(windows)]
     {
+        const EXECUTABLE_EXTS: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
         let path = Path::new(program);
-        if path.extension().is_none() {
+        let already_executable = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                EXECUTABLE_EXTS
+                    .iter()
+                    .any(|allowed| allowed[1..].eq_ignore_ascii_case(ext))
+            });
+        if !already_executable {
             let pathext =
                 std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-            let exts: Vec<&str> = pathext
+            let mut exts: Vec<&str> = pathext
                 .split(';')
                 .map(str::trim)
-                .filter(|ext| !ext.is_empty())
+                .filter(|ext| {
+                    EXECUTABLE_EXTS
+                        .iter()
+                        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+                })
                 .collect();
+            if exts.is_empty() {
+                exts.extend_from_slice(&EXECUTABLE_EXTS);
+            }
             if path.components().count() > 1 {
+                if path.is_file() {
+                    return OsString::from(program);
+                }
                 for ext in &exts {
                     let candidate = format!("{program}{ext}");
                     if Path::new(&candidate).is_file() {
                         return OsString::from(candidate);
                     }
                 }
-            } else if let Some(path_env) = std::env::var_os("PATH") {
-                for dir in std::env::split_paths(&path_env) {
-                    for ext in &exts {
-                        let candidate = dir.join(format!("{program}{ext}"));
-                        if candidate.is_file() {
-                            return candidate.into_os_string();
+            } else {
+                let path_env = custom_path
+                    .map(OsString::from)
+                    .or_else(|| std::env::var_os("PATH"));
+                if let Some(path_env) = path_env {
+                    for dir in std::env::split_paths(&path_env) {
+                        for ext in &exts {
+                            let candidate = dir.join(format!("{program}{ext}"));
+                            if candidate.is_file() {
+                                return candidate.into_os_string();
+                            }
                         }
                     }
                 }
             }
         }
     }
+    #[cfg(not(windows))]
+    let _ = custom_path;
     OsString::from(program)
 }
 
@@ -265,15 +310,27 @@ fn configured_stdio_command(settings: &McpBrainSettings) -> anyhow::Result<Comma
     if program.is_empty() {
         bail!("Configure the MCP server command in settings.");
     }
-    let resolved = resolve_stdio_program(program);
+    let custom_path = settings
+        .env
+        .iter()
+        .find(|(key, _)| key.trim().eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value.as_str());
+    let resolved = resolve_stdio_program(program, custom_path);
     let mut command = Command::new(resolved);
     command
         .args(&settings.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    for key in STRIPPED_STDIO_ENV_VARS {
-        command.env_remove(key);
+        .stderr(Stdio::null())
+        .env_clear();
+    for (key, value) in std::env::vars_os() {
+        if key.to_str().is_some_and(|name| {
+            ALLOWED_STDIO_BASE_ENV_VARS
+                .iter()
+                .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        }) {
+            command.env(key, value);
+        }
     }
     for (key, value) in &settings.env {
         if !key.trim().is_empty() {
@@ -639,18 +696,27 @@ impl Drop for HttpClient {
         let Some(session_id) = self.session_id.take() else {
             return;
         };
-        let mut request = self
-            .client
-            .delete(self.url.clone())
-            .timeout(MCP_HTTP_DELETE_TIMEOUT)
-            .header("Mcp-Session-Id", &session_id);
-        if !self.bearer_token.is_empty() {
-            request = request.bearer_auth(&self.bearer_token);
-        }
-        if let Some(version) = &self.protocol_version {
-            request = request.header("MCP-Protocol-Version", version);
-        }
-        let _ = request.send();
+        // Send session cleanup off the answer path so teardown never adds
+        // up to 300 ms of latency to brain-backed replies.
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let bearer_token = self.bearer_token.clone();
+        let protocol_version = self.protocol_version.clone();
+        let _ = std::thread::Builder::new()
+            .name("copilot-mcp-cleanup".into())
+            .spawn(move || {
+                let mut request = client
+                    .delete(url)
+                    .timeout(MCP_HTTP_DELETE_TIMEOUT)
+                    .header("Mcp-Session-Id", &session_id);
+                if !bearer_token.is_empty() {
+                    request = request.bearer_auth(&bearer_token);
+                }
+                if let Some(version) = &protocol_version {
+                    request = request.header("MCP-Protocol-Version", version);
+                }
+                let _ = request.send();
+            });
     }
 }
 
@@ -1279,11 +1345,18 @@ mod tests {
             key == "KNOWLEDGE_API_KEY"
                 && value == Some(std::ffi::OsStr::new("synthetic-mcp-secret"))
         }));
-        for stripped in STRIPPED_STDIO_ENV_VARS {
+        // Allowlisted child env never inherits arbitrary ambient secrets.
+        for secret_var in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GITHUB_TOKEN",
+            "BWS_ACCESS_TOKEN",
+            "HQ_CONVEX_URL",
+        ] {
             assert!(
-                cmd.get_envs()
-                    .any(|(key, value)| key == stripped && value.is_none()),
-                "expected {stripped} to be stripped from MCP child env"
+                !cmd.get_envs()
+                    .any(|(key, value)| key == secret_var && value.is_some()),
+                "ambient secret {secret_var} must not leak into MCP child env"
             );
         }
         assert!(
@@ -1689,5 +1762,83 @@ mod tests {
         assert_eq!(request_count.load(Ordering::Relaxed), 4);
         assert!(rendered.contains("Selected brain: MCP server."));
         assert!(rendered.contains("HTTP MCP excerpt: Starter is $19/mo."));
+    }
+
+    #[test]
+    fn stdio_mcp_connector_runs_real_node_server_and_cleans_up() {
+        let node_available = Command::new("node")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !node_available {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("mini-mcp.cjs");
+        std::fs::write(
+            &script,
+            r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: '2025-03-26',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'smoke-mcp', version: '1.0.0' }
+      }
+    }) + '\n');
+  } else if (msg.method === 'tools/call') {
+    const q = (msg.params && msg.params.arguments && msg.params.arguments.query) || '';
+    const token = process.env.SMOKE_MCP_TOKEN || '';
+    const leaked = process.env.OPENAI_API_KEY || '';
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            items: [{
+              id: 'doc-pricing',
+              title: 'Live Pricing',
+              revision: '7',
+              body: `Query=${q};Token=${token};Leaked=${leaked}`
+            }]
+          })
+        }]
+      }
+    }) + '\n');
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let mut settings = McpBrainSettings {
+            transport: McpTransport::Stdio,
+            command: "node".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            search_tool: "search_docs".into(),
+            ..McpBrainSettings::default()
+        };
+        settings
+            .env
+            .insert("SMOKE_MCP_TOKEN".into(), "ok-token".into());
+
+        let connector = McpConnector::connect(&settings).unwrap();
+        let rendered = retrieve(&connector, "pricing").unwrap();
+        assert!(rendered.contains("Selected brain: MCP server."));
+        assert!(rendered.contains("title=\"Live Pricing\" revision=7"));
+        assert!(rendered.contains("Query=pricing;Token=ok-token;Leaked="));
+        assert!(!rendered.contains("sk-"));
     }
 }

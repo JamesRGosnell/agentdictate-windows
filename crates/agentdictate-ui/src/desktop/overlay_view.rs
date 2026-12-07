@@ -78,6 +78,7 @@ pub struct RecordingOverlay {
     state: OverlayState,
     active_recording: Option<crate::ActiveRecordingPresentation>,
     waveform: WaveformFrame,
+    live_waveform: bool,
     last_sample_at: Option<Instant>,
     shown_at: Option<Instant>,
     dismissed_at: Option<Instant>,
@@ -90,6 +91,7 @@ impl RecordingOverlay {
             state,
             active_recording: None,
             waveform: WaveformFrame::default(),
+            live_waveform: false,
             last_sample_at: None,
             shown_at: None,
             dismissed_at: None,
@@ -102,6 +104,7 @@ impl RecordingOverlay {
             state: presentation.state(),
             active_recording: presentation.active_recording,
             waveform: WaveformFrame::default(),
+            live_waveform: false,
             last_sample_at: None,
             shown_at: None,
             dismissed_at: None,
@@ -125,10 +128,20 @@ impl RecordingOverlay {
     pub fn set_state(&mut self, state: OverlayState) {
         if self.state != state {
             self.waveform.reset();
+            self.live_waveform = false;
             self.last_sample_at = None;
         }
         self.state = state;
         self.active_recording = None;
+    }
+
+    /// Receives live 60 Hz waveform bins pushed directly from the daemon's
+    /// audio pipeline, bypassing filesystem WAV polling completely.
+    pub fn push_waveform(&mut self, bins: [f32; crate::WAVEFORM_SOURCE_BIN_COUNT]) {
+        if self.state == OverlayState::Recording {
+            self.live_waveform = true;
+            self.waveform.advance_live(&bins);
+        }
     }
 
     /// Starts the fade-out while keeping the last visible content untouched.
@@ -161,6 +174,7 @@ impl RecordingOverlay {
                 .map(|recording| &recording.audio_path);
         if self.state != state || recording_changed {
             self.waveform.reset();
+            self.live_waveform = false;
             self.last_sample_at = None;
         }
         self.state = state;
@@ -225,6 +239,7 @@ impl Render for RecordingOverlay {
             .to_owned();
         let busy_dot_alphas = busy_dot_alphas();
         if recording
+            && !self.live_waveform
             && self.last_sample_at.is_none_or(|sampled| {
                 now.saturating_duration_since(sampled) >= Duration::from_millis(33)
             })

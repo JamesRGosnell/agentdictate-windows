@@ -595,7 +595,7 @@ fn parse_copilot_shortcut_key(token: &str) -> Option<CopilotShortcutKey> {
         "tab" => Some(CopilotShortcutKey::Tab),
         "esc" | "escape" => Some(CopilotShortcutKey::Escape),
         "\\" | "backslash" => Some(CopilotShortcutKey::Backslash),
-        other if other.starts_with('f') && other.len() <= 3 => {
+        other if other.starts_with('f') && (2..=3).contains(&other.len()) => {
             let num: u8 = other[1..].parse().ok()?;
             (1..=12)
                 .contains(&num)
@@ -615,11 +615,28 @@ fn parse_copilot_shortcut_key(token: &str) -> Option<CopilotShortcutKey> {
     }
 }
 
+fn modifier_count(modifiers: CopilotShortcutModifiers) -> u8 {
+    u8::from(modifiers.win)
+        + u8::from(modifiers.ctrl)
+        + u8::from(modifiers.alt)
+        + u8::from(modifiers.shift)
+}
+
 fn is_reserved_system_chord(chord: ParsedCopilotChord) -> bool {
+    // Single-modifier letter/digit chords (Ctrl+C/F/W/T/1..9, Alt+F, etc.)
+    // collide globally with standard editor, browser, and menu shortcuts.
+    if matches!(
+        chord.key,
+        CopilotShortcutKey::Letter(_) | CopilotShortcutKey::Digit(_)
+    ) && modifier_count(chord.modifiers) < 2
+    {
+        return true;
+    }
     if chord.modifiers.is_ctrl_only() {
         return matches!(
             chord.key,
-            CopilotShortcutKey::Letter(b'C' | b'V' | b'X' | b'Z' | b'A' | b'S')
+            CopilotShortcutKey::Space
+                | CopilotShortcutKey::Backspace
                 | CopilotShortcutKey::Tab
                 | CopilotShortcutKey::Escape
         );
@@ -627,7 +644,10 @@ fn is_reserved_system_chord(chord: ParsedCopilotChord) -> bool {
     if chord.modifiers.is_alt_only() {
         return matches!(
             chord.key,
-            CopilotShortcutKey::Function(4) | CopilotShortcutKey::Tab | CopilotShortcutKey::Escape
+            CopilotShortcutKey::Space
+                | CopilotShortcutKey::Function(4)
+                | CopilotShortcutKey::Tab
+                | CopilotShortcutKey::Escape
         );
     }
     false
@@ -1148,7 +1168,15 @@ mod tests {
         };
         assert_eq!(custom.labels(), vec!["Win", "Ctrl", "Alt", "\u{21b5}"]);
 
-        // Shift-only and reserved Windows/editing shortcuts must be rejected.
+        // Letter F must parse as Letter(b'F'), not fail in the F1..F12 branch.
+        let letter_f = match parse_copilot_shortcut("Ctrl+Alt+F").unwrap() {
+            ParsedCopilotShortcut::Custom(chord) => chord,
+            other => panic!("unexpected parse result: {other:?}"),
+        };
+        assert_eq!(letter_f.key, CopilotShortcutKey::Letter(b'F'));
+        assert_eq!(letter_f.labels(), vec!["Ctrl", "Alt", "F"]);
+
+        // Shift-only, single-modifier letters/digits, and reserved Windows chords must be rejected.
         for bad in [
             "Enter",
             "Shift+A",
@@ -1156,13 +1184,14 @@ mod tests {
             "Shift+Tab",
             "Shift+Space",
             "Ctrl+C",
-            "Ctrl+V",
-            "Ctrl+X",
-            "Ctrl+Z",
-            "Ctrl+A",
-            "Ctrl+S",
+            "Ctrl+F",
+            "Ctrl+W",
+            "Ctrl+1",
+            "Ctrl+Space",
+            "Ctrl+Backspace",
             "Ctrl+Tab",
             "Ctrl+Esc",
+            "Alt+Space",
             "Alt+F4",
             "Alt+Tab",
             "Ctrl+UnknownKey",

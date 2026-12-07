@@ -77,7 +77,41 @@ struct CachedPage {
     text: String,
 }
 
-static BRAIN_PAGE_CACHE: Mutex<Vec<CachedPage>> = Mutex::new(Vec::new());
+struct PageLruCache {
+    entries: Vec<CachedPage>,
+}
+
+impl PageLruCache {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn get(&mut self, key: &PageCacheKey) -> Option<(String, String)> {
+        let index = self.entries.iter().position(|entry| &entry.key == key)?;
+        let entry = self.entries.remove(index);
+        let hit = (entry.title.clone(), entry.text.clone());
+        self.entries.push(entry);
+        Some(hit)
+    }
+
+    fn insert(&mut self, key: PageCacheKey, title: String, text: String) {
+        // Drop any older revision of the same page so stale revisions don't
+        // consume cache slots as pages evolve.
+        self.entries.retain(|entry| {
+            !(entry.key.source == key.source
+                && entry.key.scope == key.scope
+                && entry.key.id == key.id)
+        });
+        if self.entries.len() >= MAX_CACHED_PAGES {
+            self.entries.remove(0);
+        }
+        self.entries.push(CachedPage { key, title, text });
+    }
+}
+
+static BRAIN_PAGE_CACHE: Mutex<PageLruCache> = Mutex::new(PageLruCache::new());
 
 /// Produces a collision-resistant, secret-free cache scope fingerprint from
 /// connector identity fields without storing raw tokens or URLs in keys.
@@ -100,26 +134,14 @@ fn cached_page(key: &PageCacheKey) -> Option<(String, String)> {
     let mut cache = BRAIN_PAGE_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let index = cache.iter().position(|entry| &entry.key == key)?;
-    let entry = cache.remove(index);
-    let hit = (entry.title.clone(), entry.text.clone());
-    cache.push(entry);
-    Some(hit)
+    cache.get(key)
 }
 
 fn remember_page(key: PageCacheKey, title: String, text: String) {
     let mut cache = BRAIN_PAGE_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Drop any older revision of the same page so stale revisions don't
-    // consume cache slots as pages evolve.
-    cache.retain(|entry| {
-        !(entry.key.source == key.source && entry.key.scope == key.scope && entry.key.id == key.id)
-    });
-    if cache.len() >= MAX_CACHED_PAGES {
-        cache.remove(0);
-    }
-    cache.push(CachedPage { key, title, text });
+    cache.insert(key, title, text);
 }
 
 /// Shared HTTP client for Personal HQ reads so consecutive questions reuse the
@@ -839,6 +861,7 @@ mod tests {
 
     #[test]
     fn in_memory_cache_uses_lru_eviction() {
+        let mut cache = PageLruCache::new();
         let scope = "test-lru-eviction-scope";
         let hot = PageCacheKey {
             source: BrainSource::Leadlord,
@@ -852,12 +875,12 @@ mod tests {
             id: "cold.md".into(),
             revision: "1".into(),
         };
-        remember_page(hot.clone(), "Hot".into(), "Keep me".into());
-        remember_page(cold.clone(), "Cold".into(), "Evict me".into());
+        cache.insert(hot.clone(), "Hot".into(), "Keep me".into());
+        cache.insert(cold.clone(), "Cold".into(), "Evict me".into());
         // Touch `hot` so `cold` becomes the least recently used entry.
-        assert!(cached_page(&hot).is_some());
+        assert!(cache.get(&hot).is_some());
         for i in 0..(MAX_CACHED_PAGES - 1) {
-            remember_page(
+            cache.insert(
                 PageCacheKey {
                     source: BrainSource::Leadlord,
                     scope: scope.into(),
@@ -868,7 +891,7 @@ mod tests {
                 "x".into(),
             );
         }
-        assert!(cached_page(&cold).is_none());
-        assert!(cached_page(&hot).is_some());
+        assert!(cache.get(&cold).is_none());
+        assert!(cache.get(&hot).is_some());
     }
 }

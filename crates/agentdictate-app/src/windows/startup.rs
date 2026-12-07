@@ -192,9 +192,11 @@ fn read_daemon_desktop_marker(runtime: &Path) -> Option<(Option<u32>, Option<Str
 
 /// Records the PID and desktop the running daemon attached to, so launchers on
 /// the interactive `Default` desktop can detect and heal a stranded daemon.
+/// Called only after acquiring the IPC lock, so overwriting or removing a stale
+/// marker is always owned by this daemon.
 pub fn record_daemon_desktop(runtime: &Path) {
     let Some(name) = current_desktop_name() else {
-        clear_daemon_desktop_for_pid(runtime, std::process::id());
+        let _ = std::fs::remove_file(daemon_desktop_path(runtime));
         return;
     };
     let marker = format_daemon_desktop_marker(std::process::id(), &name);
@@ -377,17 +379,25 @@ fn spawn_outside_job<T>(mut spawn: impl FnMut(u32) -> io::Result<T>) -> io::Resu
     }
 }
 
-fn stop_running_daemon(runtime: &Path, timeout: Duration) -> anyhow::Result<()> {
-    let old_pid = read_daemon_desktop_marker(runtime).and_then(|(pid, _)| pid);
+fn stop_running_daemon(
+    runtime: &Path,
+    ipc_timeout: Duration,
+    exit_timeout: Duration,
+) -> anyhow::Result<()> {
+    let (mut client, _) = match IpcClient::connect(runtime) {
+        Ok(connected) => connected,
+        Err(_) => return Ok(()),
+    };
+    // Read the live server PID directly from the named pipe rather than the
+    // desktop marker so PID reuse or a missing marker can never wait on the
+    // wrong process.
+    let old_pid = client.peer_pid().ok();
     let old_process = old_pid.and_then(ProcessHandle::open_for_wait);
-    if let Ok((mut client, _)) = IpcClient::connect(runtime) {
-        let _ = client.send(ClientCommand::quit(1));
-    } else {
-        return Ok(());
-    }
-    let deadline = Instant::now() + timeout;
+    let _ = client.send(ClientCommand::quit(1));
+    drop(client);
+    let ipc_deadline = Instant::now() + ipc_timeout;
     let mut ipc_gone = false;
-    while Instant::now() < deadline {
+    while Instant::now() < ipc_deadline {
         if IpcClient::connect(runtime).is_err() {
             ipc_gone = true;
             break;
@@ -397,18 +407,20 @@ fn stop_running_daemon(runtime: &Path, timeout: Duration) -> anyhow::Result<()> 
     if !ipc_gone {
         anyhow::bail!(
             "Existing AgentDictate daemon did not stop within {}s",
-            timeout.as_secs()
+            ipc_timeout.as_secs()
         );
     }
-    if let Some(process) = old_process {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if !process.wait(remaining) {
-            anyhow::bail!(
-                "Existing AgentDictate daemon (PID {}) did not finish exiting within {}s",
-                old_pid.unwrap_or_default(),
-                timeout.as_secs()
-            );
-        }
+    // Give process teardown its own wait budget; if the IPC lock is already
+    // released and teardown is merely slow, warn and proceed so `restart`
+    // never strands the user without a running daemon.
+    if let Some(process) = old_process
+        && !process.wait(exit_timeout)
+    {
+        tracing::warn!(
+            pid = old_pid.unwrap_or_default(),
+            wait_secs = exit_timeout.as_secs(),
+            "old AgentDictate daemon released IPC but is still tearing down; launching replacement"
+        );
     }
     Ok(())
 }
@@ -419,7 +431,7 @@ pub fn restart_daemon_service(
     service: &Path,
     executable: &Path,
 ) -> anyhow::Result<()> {
-    stop_running_daemon(runtime, Duration::from_secs(5))?;
+    stop_running_daemon(runtime, Duration::from_secs(5), Duration::from_secs(10))?;
     let _ = std::fs::remove_file(daemon_desktop_path(runtime));
     bootstrap_daemon_service(runtime, service, executable)
 }
@@ -435,7 +447,7 @@ pub fn bootstrap_daemon_service(
                 desktop = %wrong,
                 "AgentDictate daemon is running on a non-interactive desktop; restarting it on Default"
             );
-            stop_running_daemon(runtime, Duration::from_secs(5))?;
+            stop_running_daemon(runtime, Duration::from_secs(5), Duration::from_secs(10))?;
             let _ = std::fs::remove_file(daemon_desktop_path(runtime));
         } else {
             return Ok(());

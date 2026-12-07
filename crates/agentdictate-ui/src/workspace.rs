@@ -14,6 +14,7 @@ pub enum WorkspaceAction {
     DeleteRecovery {
         id: String,
     },
+    ClearRecoveries,
     CopyRecovery {
         id: String,
     },
@@ -88,6 +89,7 @@ impl WorkspaceAction {
         match self {
             Self::RetryRecovery { id, .. } => format!("history-retry-recovery-{id}"),
             Self::DeleteRecovery { id } => format!("history-delete-recovery-{id}"),
+            Self::ClearRecoveries => "history-clear-recoveries".to_owned(),
             Self::CopyRecovery { id } => format!("history-copy-recovery-{id}"),
             Self::CopyTranscript { id } => format!("history-copy-transcript-{id}"),
             Self::SearchHistory { .. } => "history-search".to_owned(),

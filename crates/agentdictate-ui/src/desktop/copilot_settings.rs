@@ -39,6 +39,7 @@ use super::{
 type LoadCopilotSettings = dyn Fn() -> CopilotSettings + Send + Sync;
 type SaveCopilotSettings = dyn Fn(&CopilotSettings) -> Result<(), String> + Send + Sync;
 type AskDocuments = dyn Fn(&str) -> Result<String, String> + Send + Sync;
+type TestBrain = dyn Fn(&CopilotSettings) -> Result<String, String> + Send + Sync;
 
 /// Reads and writes the copilot's settings file for the main window.
 #[derive(Clone)]
@@ -47,6 +48,8 @@ pub struct CopilotSettingsStore {
     pub save: Arc<SaveCopilotSettings>,
     /// Answers a question from the knowledge folder alone, in Markdown.
     pub ask_documents: Arc<AskDocuments>,
+    /// Verifies the selected brain connection without printing source text.
+    pub test_brain: Arc<TestBrain>,
 }
 
 thread_local! {
@@ -85,6 +88,52 @@ type Toggle = (&'static str, &'static str, bool, fn(&mut CopilotSettings));
 const SAVED: &str = "Saved. Applies when your next meeting starts.";
 const KEYS_SAVED: &str = "Keys saved.";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CopilotShortcutSlot {
+    Assist,
+    Toggle,
+    Ask,
+    CatchUp,
+}
+
+impl CopilotShortcutSlot {
+    fn current(self, config: &CopilotShortcutConfig) -> &str {
+        match self {
+            Self::Assist => &config.assist,
+            Self::Toggle => &config.toggle,
+            Self::Ask => &config.ask,
+            Self::CatchUp => &config.catch_up,
+        }
+    }
+
+    fn set(self, config: &mut CopilotShortcutConfig, value: String) {
+        match self {
+            Self::Assist => config.assist = value,
+            Self::Toggle => config.toggle = value,
+            Self::Ask => config.ask = value,
+            Self::CatchUp => config.catch_up = value,
+        }
+    }
+
+    const fn default_display(self) -> &'static str {
+        match self {
+            Self::Assist => "Ctrl+Enter",
+            Self::Toggle => "Ctrl+\\",
+            Self::Ask => "Ctrl+Shift+Enter",
+            Self::CatchUp => "Ctrl+Shift+Backspace",
+        }
+    }
+
+    const fn slug(self) -> &'static str {
+        match self {
+            Self::Assist => "assist",
+            Self::Toggle => "toggle",
+            Self::Ask => "ask",
+            Self::CatchUp => "catch-up",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CopilotSettingsState {
     settings: Option<CopilotSettings>,
@@ -104,15 +153,15 @@ pub(super) struct CopilotSettingsState {
     user_name: Option<Entity<InputState>>,
     calendar: Option<Entity<InputState>>,
     webhook: Option<Entity<InputState>>,
-    shortcut_assist: Option<Entity<InputState>>,
-    shortcut_toggle: Option<Entity<InputState>>,
-    shortcut_ask: Option<Entity<InputState>>,
-    shortcut_catch_up: Option<Entity<InputState>>,
+    capturing_shortcut: Option<CopilotShortcutSlot>,
+    shortcut_capture_error: Option<String>,
     /// A question to try against the knowledge folder.
     docs_question: Option<Entity<InputState>>,
     /// The answer to it, or why there is none, in Markdown.
     docs_answer: Option<String>,
     docs_asking: bool,
+    brain_testing: bool,
+    brain_test_result: Option<Result<String, String>>,
     /// Whether the rarely changed settings are shown; closed on each open.
     advanced_open: bool,
     feedback: Option<String>,
@@ -181,7 +230,6 @@ impl CopilotSettingsState {
         let mcp_url = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://\u{2026} or http://127.0.0.1:\u{2026}/mcp")
-                .masked(true)
                 .default_value(settings.mcp_brain.url.clone())
         });
         let mcp_token = cx.new(|cx| {
@@ -217,26 +265,6 @@ impl CopilotSettingsState {
                 .masked(true)
                 .default_value(settings.webhook_url.clone())
         });
-        let shortcut_assist = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Default (Ctrl+Enter), e.g. Ctrl+Alt+Enter or off")
-                .default_value(settings.shortcuts.assist.clone())
-        });
-        let shortcut_toggle = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Default (Ctrl+\\), e.g. Ctrl+Alt+\\ or off")
-                .default_value(settings.shortcuts.toggle.clone())
-        });
-        let shortcut_ask = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Default (Ctrl+Shift+Enter) or off")
-                .default_value(settings.shortcuts.ask.clone())
-        });
-        let shortcut_catch_up = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Default (Ctrl+Shift+Backspace) or off")
-                .default_value(settings.shortcuts.catch_up.clone())
-        });
         let docs_question = cx.new(|cx| {
             InputState::new(window, cx).placeholder("e.g. What does the Team plan cost per seat?")
         });
@@ -258,16 +286,20 @@ impl CopilotSettingsState {
             user_name: Some(user_name),
             calendar: Some(calendar),
             webhook: Some(webhook),
-            shortcut_assist: Some(shortcut_assist),
-            shortcut_toggle: Some(shortcut_toggle),
-            shortcut_ask: Some(shortcut_ask),
-            shortcut_catch_up: Some(shortcut_catch_up),
+            capturing_shortcut: None,
+            shortcut_capture_error: None,
             docs_question: Some(docs_question),
             docs_answer: None,
             docs_asking: false,
+            brain_testing: false,
+            brain_test_result: None,
             advanced_open: false,
             feedback: None,
         }
+    }
+
+    pub(super) const fn is_capturing_shortcut(&self) -> bool {
+        self.capturing_shortcut.is_some()
     }
 
     pub(super) fn model(&self) -> Option<CopilotSectionModel> {
@@ -289,13 +321,13 @@ impl CopilotSettingsState {
             user_name: self.user_name.clone()?,
             calendar: self.calendar.clone()?,
             webhook: self.webhook.clone()?,
-            shortcut_assist: self.shortcut_assist.clone()?,
-            shortcut_toggle: self.shortcut_toggle.clone()?,
-            shortcut_ask: self.shortcut_ask.clone()?,
-            shortcut_catch_up: self.shortcut_catch_up.clone()?,
+            capturing_shortcut: self.capturing_shortcut,
+            shortcut_capture_error: self.shortcut_capture_error.clone(),
             docs_question: self.docs_question.clone()?,
             docs_answer: self.docs_answer.clone(),
             docs_asking: self.docs_asking,
+            brain_testing: self.brain_testing,
+            brain_test_result: self.brain_test_result.clone(),
             advanced_open: self.advanced_open,
             feedback: self.feedback.clone(),
         })
@@ -320,13 +352,13 @@ pub(super) struct CopilotSectionModel {
     user_name: Entity<InputState>,
     calendar: Entity<InputState>,
     webhook: Entity<InputState>,
-    shortcut_assist: Entity<InputState>,
-    shortcut_toggle: Entity<InputState>,
-    shortcut_ask: Entity<InputState>,
-    shortcut_catch_up: Entity<InputState>,
+    capturing_shortcut: Option<CopilotShortcutSlot>,
+    shortcut_capture_error: Option<String>,
     docs_question: Entity<InputState>,
     docs_answer: Option<String>,
     docs_asking: bool,
+    brain_testing: bool,
+    brain_test_result: Option<Result<String, String>>,
     advanced_open: bool,
     feedback: Option<String>,
 }
@@ -416,31 +448,6 @@ impl SettingsShell {
         let user_name = read(&self.copilot.user_name, cx);
         let calendar = read(&self.copilot.calendar, cx);
         let webhook = read(&self.copilot.webhook, cx);
-        let shortcut_assist = read(&self.copilot.shortcut_assist, cx);
-        let shortcut_toggle = read(&self.copilot.shortcut_toggle, cx);
-        let shortcut_ask = read(&self.copilot.shortcut_ask, cx);
-        let shortcut_catch_up = read(&self.copilot.shortcut_catch_up, cx);
-        if let Some(current) = self.copilot.settings.as_ref() {
-            let candidate_shortcuts = CopilotShortcutConfig {
-                assist: shortcut_assist
-                    .clone()
-                    .unwrap_or_else(|| current.shortcuts.assist.clone()),
-                toggle: shortcut_toggle
-                    .clone()
-                    .unwrap_or_else(|| current.shortcuts.toggle.clone()),
-                ask: shortcut_ask
-                    .clone()
-                    .unwrap_or_else(|| current.shortcuts.ask.clone()),
-                catch_up: shortcut_catch_up
-                    .clone()
-                    .unwrap_or_else(|| current.shortcuts.catch_up.clone()),
-            };
-            if let Err(error) = candidate_shortcuts.validate() {
-                self.copilot.feedback = Some(error);
-                cx.notify();
-                return;
-            }
-        }
         self.update_copilot(cx, |settings| {
             if let Some(cli) = leadlord_cli {
                 settings.leadlord_brain_cli = cli;
@@ -475,18 +482,6 @@ impl SettingsShell {
             if let Some(webhook) = webhook {
                 settings.webhook_url = webhook;
             }
-            if let Some(shortcut) = shortcut_assist {
-                settings.shortcuts.assist = shortcut;
-            }
-            if let Some(shortcut) = shortcut_toggle {
-                settings.shortcuts.toggle = shortcut;
-            }
-            if let Some(shortcut) = shortcut_ask {
-                settings.shortcuts.ask = shortcut;
-            }
-            if let Some(shortcut) = shortcut_catch_up {
-                settings.shortcuts.catch_up = shortcut;
-            }
             if let Some(profile) = profile {
                 settings.profile = profile;
             }
@@ -495,6 +490,153 @@ impl SettingsShell {
             }
         });
     }
+
+    pub(super) fn begin_copilot_shortcut_capture(
+        &mut self,
+        slot: CopilotShortcutSlot,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.shortcut_capture_active = false;
+        self.settings.shortcut_capture_error = None;
+        self.copilot.capturing_shortcut = Some(slot);
+        self.copilot.shortcut_capture_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn cancel_copilot_shortcut_capture(&mut self, cx: &mut Context<Self>) {
+        self.copilot.capturing_shortcut = None;
+        self.copilot.shortcut_capture_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn set_copilot_shortcut_value(
+        &mut self,
+        slot: CopilotShortcutSlot,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = self.copilot.settings.as_ref() else {
+            return;
+        };
+        let mut candidate = current.shortcuts.clone();
+        slot.set(&mut candidate, value.clone());
+        if let Err(error) = candidate.validate() {
+            self.copilot.shortcut_capture_error = Some(error.clone());
+            self.copilot.feedback = Some(error);
+            cx.notify();
+            return;
+        }
+        self.copilot.capturing_shortcut = None;
+        self.copilot.shortcut_capture_error = None;
+        self.update_copilot(cx, move |settings| {
+            slot.set(&mut settings.shortcuts, value);
+        });
+    }
+
+    pub(super) fn capture_copilot_shortcut(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slot) = self.copilot.capturing_shortcut else {
+            return;
+        };
+        if keystroke.key.eq_ignore_ascii_case("escape")
+            && keystroke.modifiers == gpui::Modifiers::none()
+        {
+            self.cancel_copilot_shortcut_capture(cx);
+            return;
+        }
+        match captured_copilot_shortcut(keystroke) {
+            Ok(shortcut) => self.set_copilot_shortcut_value(slot, shortcut, cx),
+            Err(error) => {
+                self.copilot.shortcut_capture_error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Saves pending brain inputs and tests the selected brain connection in the background.
+    fn test_copilot_brain(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = store() else {
+            return;
+        };
+        if self.copilot.brain_testing {
+            return;
+        }
+        self.save_copilot_text(cx);
+        let Some(settings) = self.copilot.settings.clone() else {
+            return;
+        };
+        self.copilot.brain_testing = true;
+        self.copilot.brain_test_result = None;
+        cx.notify();
+        let task = cx.background_spawn(async move { (store.test_brain)(&settings) });
+        cx.spawn(async move |shell, cx| {
+            let result = task.await;
+            if let Some(shell) = shell.upgrade() {
+                shell
+                    .update(cx, |shell, cx| {
+                        shell.copilot.brain_testing = false;
+                        shell.copilot.brain_test_result = Some(result);
+                        cx.notify();
+                    })
+                    .ok();
+            }
+        })
+        .detach();
+    }
+}
+
+fn captured_copilot_shortcut(keystroke: &gpui::Keystroke) -> Result<String, String> {
+    if keystroke.modifiers.function {
+        return Err("The Function modifier is not supported.".to_owned());
+    }
+    let normalized = keystroke.key.to_ascii_lowercase();
+    let key = match normalized.as_str() {
+        "enter" | "return" => "Enter".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "space" => "Space".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "escape" => "Esc".to_owned(),
+        "\\" | "backslash" => "\\".to_owned(),
+        other if other.starts_with('f') && (2..=3).contains(&other.len()) => {
+            if other[1..]
+                .parse::<u8>()
+                .is_ok_and(|num| (1..=12).contains(&num))
+            {
+                other.to_ascii_uppercase()
+            } else {
+                return Err("Unsupported key.".to_owned());
+            }
+        }
+        single if single.len() == 1 && single.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+            single.to_ascii_uppercase()
+        }
+        _ => {
+            return Err(
+                "Use Enter, Backspace, Space, Tab, \\, F1-F12, or a letter/digit with modifiers."
+                    .to_owned(),
+            );
+        }
+    };
+    let mut parts = Vec::with_capacity(5);
+    if keystroke.modifiers.platform {
+        parts.push("Win".to_owned());
+    }
+    if keystroke.modifiers.control {
+        parts.push("Ctrl".to_owned());
+    }
+    if keystroke.modifiers.alt {
+        parts.push("Alt".to_owned());
+    }
+    if keystroke.modifiers.shift {
+        parts.push("Shift".to_owned());
+    }
+    parts.push(key);
+    let chord = parts.join("+");
+    agentdictate_core::parse_copilot_shortcut(&chord)?;
+    Ok(chord)
 }
 
 impl SettingsShell {
@@ -586,13 +728,13 @@ pub(super) fn section(
         user_name,
         calendar,
         webhook,
-        shortcut_assist,
-        shortcut_toggle,
-        shortcut_ask,
-        shortcut_catch_up,
+        capturing_shortcut,
+        shortcut_capture_error,
         docs_question,
         docs_answer,
         docs_asking,
+        brain_testing,
+        brain_test_result,
         advanced_open,
         ..
     } = model;
@@ -695,13 +837,17 @@ pub(super) fn section(
         .into_iter()
         .enumerate()
         .map(|(index, source)| {
-            chip(
-                format!("copilot-settings-brain-{index}"),
-                source.label(),
-                source == settings.brain_source,
-                cx,
-                move |settings| settings.brain_source = source,
-            )
+            let id = format!("copilot-settings-brain-{index}");
+            let selector = id.clone();
+            action_button(gpui::ElementId::Name(id.into()))
+                .debug_selector(move || selector.clone())
+                .small()
+                .selected(source == settings.brain_source)
+                .label(source.label())
+                .on_click(cx.listener(move |shell, _, _, cx| {
+                    shell.copilot.brain_test_result = None;
+                    shell.update_copilot(cx, move |settings| settings.brain_source = source);
+                }))
         })
         .collect::<Vec<_>>();
     let mcp_transport_chips = McpTransport::ALL
@@ -1146,6 +1292,54 @@ pub(super) fn section(
                     theme,
                     cx,
                 ))
+        })
+        .when(settings.brain_source != BrainSource::None, |group| {
+            group.child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(gpui_color(theme.border))
+                    .py_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(setting_label(
+                                "Verify connection",
+                                "Runs a live read against the selected brain (source text withheld)",
+                                theme,
+                            ))
+                            .child(
+                                action_button("copilot-settings-brain-test")
+                                    .debug_selector(|| "copilot-settings-brain-test".to_owned())
+                                    .small()
+                                    .label(if brain_testing {
+                                        "Testing\u{2026}"
+                                    } else {
+                                        "Test connection"
+                                    })
+                                    .on_click(cx.listener(|shell, _, _, cx| {
+                                        shell.test_copilot_brain(cx);
+                                    })),
+                            ),
+                    )
+                    .when_some(brain_test_result, |row, result| {
+                        let (message, color) = match result {
+                            Ok(ok) => (ok, theme.accent),
+                            Err(err) => (err, theme.danger),
+                        };
+                        row.child(
+                            gpui::div()
+                                .debug_selector(|| "copilot-settings-brain-test-result".to_owned())
+                                .text_xs()
+                                .text_color(gpui_color(color))
+                                .child(message),
+                        )
+                    }),
+            )
         });
         let documents = v_flex()
             .w_full()
@@ -1181,39 +1375,43 @@ pub(super) fn section(
             .when_some(asked, |column, answer| column.child(answer));
         let shortcuts_group =
             advanced_group("copilot-settings-advanced-shortcuts", "Shortcuts", theme)
-                .child(input_save_row(
-                    "copilot-settings-shortcut-assist",
+                .child(copilot_shortcut_row(
+                    CopilotShortcutSlot::Assist,
                     "Ask AI shortcut",
-                    "Leave blank for Ctrl+Enter, set another chord, or type off to disable",
-                    &shortcut_assist,
-                    "copilot-settings-save-shortcut-assist",
+                    "Triggers an answer from your screen and the conversation",
+                    &settings.shortcuts,
+                    capturing_shortcut,
+                    shortcut_capture_error.as_deref(),
                     theme,
                     cx,
                 ))
-                .child(input_save_row(
-                    "copilot-settings-shortcut-toggle",
+                .child(copilot_shortcut_row(
+                    CopilotShortcutSlot::Toggle,
                     "Show or hide shortcut",
-                    "Leave blank for Ctrl+\\, set another chord, or type off to disable",
-                    &shortcut_toggle,
-                    "copilot-settings-save-shortcut-toggle",
+                    "Toggles the Meeting Copilot window",
+                    &settings.shortcuts,
+                    capturing_shortcut,
+                    shortcut_capture_error.as_deref(),
                     theme,
                     cx,
                 ))
-                .child(input_save_row(
-                    "copilot-settings-shortcut-ask",
+                .child(copilot_shortcut_row(
+                    CopilotShortcutSlot::Ask,
                     "Type a question shortcut",
-                    "Leave blank for Ctrl+Shift+Enter, set another chord, or type off",
-                    &shortcut_ask,
-                    "copilot-settings-save-shortcut-ask",
+                    "Opens and focuses the question input box",
+                    &settings.shortcuts,
+                    capturing_shortcut,
+                    shortcut_capture_error.as_deref(),
                     theme,
                     cx,
                 ))
-                .child(input_save_row(
-                    "copilot-settings-shortcut-catch-up",
+                .child(copilot_shortcut_row(
+                    CopilotShortcutSlot::CatchUp,
                     "Catch me up shortcut",
-                    "Leave blank for Ctrl+Shift+Backspace, set another chord, or type off",
-                    &shortcut_catch_up,
-                    "copilot-settings-save-shortcut-catch-up",
+                    "Summarizes what was just discussed",
+                    &settings.shortcuts,
+                    capturing_shortcut,
+                    shortcut_capture_error.as_deref(),
                     theme,
                     cx,
                 ));
@@ -1699,4 +1897,150 @@ fn save_button(
         .primary()
         .label("Save")
         .on_click(cx.listener(|shell, _, _, cx| shell.save_copilot_text(cx)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copilot_shortcut_row(
+    slot: CopilotShortcutSlot,
+    label: &'static str,
+    detail: &'static str,
+    config: &CopilotShortcutConfig,
+    capturing: Option<CopilotShortcutSlot>,
+    capture_error: Option<&str>,
+    theme: ThemeTokens,
+    cx: &mut Context<SettingsShell>,
+) -> gpui::Div {
+    let raw = slot.current(config).trim();
+    let is_default = raw.is_empty();
+    let is_disabled = matches!(
+        agentdictate_core::parse_copilot_shortcut(raw),
+        Ok(agentdictate_core::ParsedCopilotShortcut::Disabled)
+    );
+    let badge = if is_default {
+        format!("{} (default)", slot.default_display())
+    } else if is_disabled {
+        "Off".to_owned()
+    } else {
+        raw.to_owned()
+    };
+    let is_capturing = capturing == Some(slot);
+    let slug = slot.slug();
+    let row_selector = format!("copilot-settings-shortcut-{slug}");
+    let change_id = format!("copilot-settings-shortcut-{slug}-change");
+    let cancel_id = format!("copilot-settings-shortcut-{slug}-cancel");
+    let default_id = format!("copilot-settings-shortcut-{slug}-default");
+    let off_id = format!("copilot-settings-shortcut-{slug}-off");
+    let change_selector = change_id.clone();
+    let cancel_selector = cancel_id.clone();
+    let default_selector = default_id.clone();
+    let off_selector = off_id.clone();
+
+    h_flex()
+        .debug_selector(move || row_selector.clone())
+        .min_h(px(54.))
+        .items_start()
+        .flex_wrap()
+        .justify_between()
+        .gap_6()
+        .border_b_1()
+        .border_color(gpui_color(theme.border))
+        .py_2()
+        .child(setting_label(label, detail, theme))
+        .child(
+            v_flex()
+                .items_end()
+                .gap_1()
+                .when(!is_capturing, |control| {
+                    control.child(
+                        h_flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                gpui::div()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(gpui_color(theme.border))
+                                    .px_3()
+                                    .py_1()
+                                    .text_sm()
+                                    .child(badge),
+                            )
+                            .child(
+                                action_button(gpui::ElementId::Name(change_id.into()))
+                                    .debug_selector(move || change_selector.clone())
+                                    .small()
+                                    .label("Change")
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        shell.begin_copilot_shortcut_capture(slot, cx);
+                                    })),
+                            )
+                            .when(!is_default, |row| {
+                                row.child(
+                                    action_button(gpui::ElementId::Name(default_id.into()))
+                                        .debug_selector(move || default_selector.clone())
+                                        .small()
+                                        .label("Default")
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.set_copilot_shortcut_value(
+                                                slot,
+                                                String::new(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .when(!is_disabled, |row| {
+                                row.child(
+                                    action_button(gpui::ElementId::Name(off_id.into()))
+                                        .debug_selector(move || off_selector.clone())
+                                        .small()
+                                        .label("Off")
+                                        .on_click(cx.listener(move |shell, _, _, cx| {
+                                            shell.set_copilot_shortcut_value(
+                                                slot,
+                                                "off".to_owned(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            }),
+                    )
+                })
+                .when(is_capturing, |control| {
+                    control
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    gpui::div()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(gpui_color(theme.accent))
+                                        .px_3()
+                                        .py_1()
+                                        .text_sm()
+                                        .child("Press a shortcut\u{2026}"),
+                                )
+                                .child(
+                                    action_button(gpui::ElementId::Name(cancel_id.into()))
+                                        .debug_selector(move || cancel_selector.clone())
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|shell, _, _, cx| {
+                                            shell.cancel_copilot_shortcut_capture(cx);
+                                        })),
+                                ),
+                        )
+                        .when_some(capture_error.map(str::to_owned), |control, error| {
+                            control.child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(gpui_color(theme.danger))
+                                    .child(error),
+                            )
+                        })
+                }),
+        )
 }

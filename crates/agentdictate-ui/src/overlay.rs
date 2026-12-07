@@ -33,6 +33,15 @@ pub const OVERLAY_FADE_HOLD: Duration = Duration::from_millis(150);
 pub const OVERLAY_NOTICE_HOLD: Duration = Duration::from_millis(2_500);
 const WAV_HEADER_BYTES: u64 = 44;
 const RECENT_SAMPLE_COUNT: usize = 2_816;
+/// Number of 16 kHz samples (~176 ms) summarized into the 44 waveform bins.
+pub const WAVEFORM_WINDOW_SAMPLES: usize = RECENT_SAMPLE_COUNT;
+
+/// Events received by the transient recording overlay window.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OverlayInput {
+    Presentation(OverlayPresentation),
+    Waveform([f32; WAVEFORM_SOURCE_BIN_COUNT]),
+}
 
 /// Recording-only data required by the transient presentation.
 ///
@@ -110,6 +119,48 @@ fn recent_wav_samples(path: &Path, sample_count: usize) -> Vec<i16> {
         .chunks_exact(2)
         .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
         .collect()
+}
+
+/// Summarizes a recent window of normalized `[-1.0, 1.0]` 16 kHz mono samples
+/// directly into the 44 peak/RMS waveform bins without touching the filesystem.
+#[must_use]
+pub fn waveform_bins_from_f32(samples: &[f32]) -> [f32; WAVEFORM_SOURCE_BIN_COUNT] {
+    let mut values = [0.0; WAVEFORM_SOURCE_BIN_COUNT];
+    if samples.is_empty() {
+        return values;
+    }
+    let chunk_size = (samples.len() / WAVEFORM_SOURCE_BIN_COUNT).max(1);
+    for (index, value) in values.iter_mut().enumerate() {
+        let start = index * chunk_size;
+        let end = if index == WAVEFORM_SOURCE_BIN_COUNT - 1 {
+            samples.len()
+        } else {
+            samples.len().min(start + chunk_size)
+        };
+        let Some(chunk) = samples.get(start..end) else {
+            continue;
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        let mut peak = 0.0_f64;
+        let mut sum_sq = 0.0_f64;
+        for &raw in chunk {
+            let sample = if raw.is_finite() {
+                f64::from(raw.clamp(-1.0, 1.0))
+            } else {
+                0.0
+            };
+            let abs = sample.abs();
+            if abs > peak {
+                peak = abs;
+            }
+            sum_sq += sample * sample;
+        }
+        let rms = (sum_sq / chunk.len() as f64).sqrt();
+        *value = ((peak * 0.65) + (rms * 0.35)).min(1.0) as f32;
+    }
+    values
 }
 
 fn waveform_bins(samples: &[i16]) -> [f32; WAVEFORM_SOURCE_BIN_COUNT] {
@@ -203,6 +254,16 @@ impl WaveformFrame {
     }
 
     pub fn advance(&mut self, source: &[f32]) {
+        self.advance_with_factors(source, 0.62, 0.34);
+    }
+
+    /// Smoothed step calibrated for ~60 Hz live bins pushed directly from the
+    /// daemon's audio pipeline (matching the 30 Hz envelope without stepping).
+    pub fn advance_live(&mut self, source: &[f32]) {
+        self.advance_with_factors(source, 0.48, 0.22);
+    }
+
+    fn advance_with_factors(&mut self, source: &[f32], attack: f32, decay: f32) {
         let targets = fit_waveform(source, WAVEFORM_BAR_COUNT);
         for (current, target) in self.levels.iter_mut().zip(targets) {
             let gated = if target < 0.005 {
@@ -210,7 +271,7 @@ impl WaveformFrame {
             } else {
                 ((target - 0.005) / 0.13).min(1.0)
             };
-            let factor = if gated > *current { 0.62 } else { 0.34 };
+            let factor = if gated > *current { attack } else { decay };
             *current = (*current * (1.0 - factor)) + (gated * factor);
         }
     }

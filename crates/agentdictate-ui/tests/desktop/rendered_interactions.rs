@@ -2124,6 +2124,12 @@ fn copilot_store(
             Ok(())
         }),
         ask_documents: Arc::new(|question| Ok(format!("Asked: {question}"))),
+        test_brain: Arc::new(|settings| {
+            Ok(format!(
+                "{} connected (test).",
+                settings.brain_source.label()
+            ))
+        }),
     });
     saved
 }

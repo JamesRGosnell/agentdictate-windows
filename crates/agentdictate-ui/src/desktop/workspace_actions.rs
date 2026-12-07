@@ -189,6 +189,8 @@ impl SettingsShell {
                 "Click Confirm delete to move this meeting's notes to the Recycle Bin, or continue elsewhere to cancel."
             } else if matches!(action, WorkspaceAction::SendMeetingToLeadlord { .. }) {
                 "Click Confirm send to share this whole conversation with everyone at Leadlord, or continue elsewhere to cancel."
+            } else if matches!(action, WorkspaceAction::ClearRecoveries) {
+                "Click Confirm clear all to permanently remove every saved recovery item and its audio, or continue elsewhere to cancel."
             } else {
                 "Click Confirm delete to permanently remove this item, or continue elsewhere to cancel."
             };

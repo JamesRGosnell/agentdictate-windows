@@ -56,10 +56,11 @@ pub use model_catalog::{
 pub use overlay::{
     ActiveRecordingPresentation, NOTICE_CARD_MAX_WIDTH, OVERLAY_BOTTOM_GAP, OVERLAY_FADE_HOLD,
     OVERLAY_FADE_IN, OVERLAY_FADE_OUT, OVERLAY_HEIGHT, OVERLAY_NOTICE_HOLD, OVERLAY_WIDTH,
-    OverlayPresentation, OverlayState, OverlayWindowPolicy, RECORDING_CARD_WIDTH,
-    RecordingOverlayLayout, WAVEFORM_BAR_COUNT, WAVEFORM_SOURCE_BIN_COUNT, WaveformArea,
-    WaveformBar, WaveformFrame, elapsed_seconds, fit_waveform, format_elapsed, overlay_fade_active,
-    overlay_opacity, recording_overlay_layout, sample_recent_wav, waveform_bars,
+    OverlayInput, OverlayPresentation, OverlayState, OverlayWindowPolicy, RECORDING_CARD_WIDTH,
+    RecordingOverlayLayout, WAVEFORM_BAR_COUNT, WAVEFORM_SOURCE_BIN_COUNT, WAVEFORM_WINDOW_SAMPLES,
+    WaveformArea, WaveformBar, WaveformFrame, elapsed_seconds, fit_waveform, format_elapsed,
+    overlay_fade_active, overlay_opacity, recording_overlay_layout, sample_recent_wav,
+    waveform_bars, waveform_bins_from_f32,
 };
 pub use replacements::{ReplacementDraft, ReplacementRuleViewModel, ReplacementsViewModel};
 pub use route::{Route, RouteParseError};
