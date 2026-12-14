@@ -9,6 +9,8 @@ pub enum CopilotMode {
     #[default]
     General,
     Sales,
+    /// The other side sells something the user may buy.
+    Vendor,
     Interview,
     Recruiting,
     Lecture,
@@ -16,9 +18,10 @@ pub enum CopilotMode {
 }
 
 impl CopilotMode {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Sales,
+        Self::Vendor,
         Self::Interview,
         Self::Recruiting,
         Self::Lecture,
@@ -30,6 +33,7 @@ impl CopilotMode {
         match self {
             Self::General => "General",
             Self::Sales => "Sales call",
+            Self::Vendor => "Vendor call",
             Self::Interview => "Job interview",
             Self::Recruiting => "Hiring",
             Self::Lecture => "Lecture",
@@ -44,6 +48,12 @@ impl CopilotMode {
                 "Help the user sound sharp, warm, and effortless in real time: give direct answers, accurate facts, and natural peer-to-peer lines they can say out loud."
             }
             Self::Sales => SALES_GUIDANCE,
+            Self::Vendor => {
+                "The user is the buyer: the other side sells something the user may or may not need. Help the user find out the truth and decide, never sell. \
+Press politely for specifics: the all-in price with renewals and add-ons, what is not included, what breaks for a company like theirs, proof from similar customers, \
+contract length, and how to leave with their data. Turn vague or promotional answers into one short, friendly follow-up that asks for the number, the condition, or an example. \
+Never commit the user to buy, sign, or share a budget, and never praise the product."
+            }
             Self::Interview => {
                 "The user is the candidate in a job interview. Give answers in the user's voice using the STAR pattern where useful, keep them specific and honest, and highlight relevant experience from the user's background."
             }
@@ -75,6 +85,10 @@ and end with one easy question that moves toward a decision.\n"
                 "This is a negotiation. Stay calm, warm, and unhurried: label their concern without conceding, \
 offer a clear trade-off rather than a raw discount, or ask one calibrated \"how\" or \"what\" question.\n"
             }
+            Self::Vendor => {
+                "I am the buyer on a call with a vendor. Never sell, defend, or praise their product. When they are waiting for my reply, \
+answer briefly and honestly; otherwise give me one short, friendly question that pins down a number, a condition, or an example.\n"
+            }
             Self::General | Self::Interview | Self::Recruiting | Self::Lecture => "",
         }
     }
@@ -84,6 +98,13 @@ offer a clear trade-off rather than a raw discount, or ask one calibrated \"how\
     pub const fn checklist(self) -> &'static [&'static str] {
         match self {
             Self::General | Self::Lecture => &[],
+            Self::Vendor => &[
+                "What it costs, all in",
+                "What it does not cover",
+                "Proof from companies like yours",
+                "Contract and how to leave",
+                "Next step",
+            ],
             // One item per CLOSER stage, in call order.
             Self::Sales => &[
                 "Why they're on the call",
@@ -121,6 +142,9 @@ offer a clear trade-off rather than a raw discount, or ask one calibrated \"how\
     pub const fn notes_section(self) -> &'static str {
         match self {
             Self::General => "",
+            Self::Vendor => {
+                "**Vendor notes**: one bullet each for price (all in, with renewals and add-ons), what is not included, contract and exit terms, claims they made that still need proof, and what they promised to send, writing \"Not discussed\" where the transcript says nothing"
+            }
             Self::Sales => {
                 "**Deal notes**: one bullet per CLOSER stage (why they came to the call, their problem and cost of inaction in their words, what they have tried and why it fell short, the outcome/ROI they want, each concern raised and what resolved or remains open, and the decision or agreed next step with owner and date), then one each for economic buyer/champion, compliance/approval process, budget, timeline, and competitors or in-house alternatives mentioned, writing \"Not discussed\" where the transcript says nothing. Then add **Playbook candidates**: for any tough question or objection they raised that was not already cleanly answered, draft one ready-to-paste Markdown block with a quoted heading `## \"<what they asked>\"` and a crisp, natural 1-to-3 sentence spoken answer in your voice (using only facts stated in the call, never inventing claims), plus any standout off-script line you landed that visibly resonated; write \"None\" if nothing new came up"
             }

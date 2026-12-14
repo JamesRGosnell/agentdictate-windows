@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 
 use agentdictate_core::{
     AlertKind, CallView, ChecklistItem, CopilotAlert, CopilotEffort, CopilotEvent, CopilotInsights,
-    CopilotProvider, SpeakerLabels, TranscriptLine, answer_system_prompt, call_view_system_prompt,
-    call_view_user_prompt, insights_system_prompt, insights_user_prompt_with, language_name,
-    meeting_checklist, mentions_name, only_listening, parse_call_view, parse_insights,
-    parse_self_check, parse_translation, render_transcript, self_check_system_prompt,
-    self_check_user_prompt, states_a_figure, translation_system_prompt, utterance_similarity,
+    CopilotMode, CopilotProvider, SpeakerLabels, TranscriptLine, answer_system_prompt,
+    call_view_system_prompt, call_view_user_prompt, insights_system_prompt,
+    insights_user_prompt_with, language_name, meeting_checklist, mentions_name, only_listening,
+    parse_call_view, parse_insights, parse_self_check, parse_translation, render_transcript,
+    self_check_system_prompt, self_check_user_prompt, states_a_figure, translation_system_prompt,
+    utterance_similarity,
 };
 
 use crate::copilot::journal::Entry;
@@ -210,7 +211,13 @@ impl Engine {
             .filter(|item| item.done)
             .map(|item| item.label.clone())
             .collect();
-        self.checklist = meeting_checklist(self.settings.mode, &self.settings.meeting_goal)
+        // The user's own questions take the place of the type's checklist.
+        let mode = if self.tracker.active().is_some() {
+            CopilotMode::General
+        } else {
+            self.settings.mode
+        };
+        self.checklist = meeting_checklist(mode, &self.settings.meeting_goal)
             .into_iter()
             .map(|label| ChecklistItem {
                 done: done.contains(&label),

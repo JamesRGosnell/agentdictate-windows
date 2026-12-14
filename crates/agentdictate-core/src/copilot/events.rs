@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CopilotInsights, CopilotMode, CopilotSettings, ModelChoice, RewriteStyle, Speaker,
+    CopilotInsights, CopilotMode, CopilotSettings, MeetingPlan, ModelChoice, RewriteStyle, Speaker,
     TranscriptLine, VoiceNames, utterance_similarity,
 };
 
@@ -239,6 +239,20 @@ pub enum CopilotEvent {
     Promises(Vec<String>),
     /// The meeting's checklist as it stands.
     Checklist(Vec<ChecklistItem>),
+    /// The questions the user prepared and where each stands; `None` when
+    /// there are none for this meeting.
+    Plan(Option<Box<MeetingPlan>>),
+    /// A prepared question to say now.
+    PlanPrompt {
+        id: u64,
+        /// The question's few-word name.
+        label: String,
+        /// It presses on an answer rather than raising a new question.
+        follow_up: bool,
+        line: String,
+        /// The user picked it, so it shows whatever else is open.
+        requested: bool,
+    },
     /// Something that needs the user's eye now.
     Alert(CopilotAlert),
     /// What to know going in: the last meeting with these people and what
@@ -355,6 +369,13 @@ pub enum CopilotAction {
     NameSpeaker {
         voice: u8,
         name: String,
+    },
+    /// Puts a prepared question, by position, on the bar to say now.
+    AskPlanned(usize),
+    /// Marks a prepared question answered, or open again.
+    TickPlanned {
+        index: usize,
+        done: bool,
     },
     /// The user opened the wrap-up from the notes-ready bar.
     KeepOpen,

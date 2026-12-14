@@ -20,6 +20,7 @@ use crate::copilot::voices::VoiceTracker;
 use super::answers::{ActiveAnswer, AnswerKind, GHOST_TTL, GhostDraft};
 use super::audio::{EarlyTranscript, LiveLane, PendingMine, ThemSpan, TranscriptionJob};
 use super::insights::WindowLooks;
+use super::plan::PlanTracker;
 use super::turns::PendingTurn;
 use super::wrap_up::NOTES_READY_WAIT;
 use super::{AudioControl, AudioSink, EngineMsg, HotkeyCommand, Services, UiSink};
@@ -74,6 +75,9 @@ pub(crate) struct Engine {
     pub(super) last_heard: Instant,
     pub(super) pending_mine: Vec<PendingMine>,
     pub(super) them_speaking: bool,
+    pub(super) me_speaking: bool,
+    /// When anyone last started or stopped speaking.
+    pub(super) last_speech: Instant,
     /// When the other side's speech stopped, on the session clock, while a
     /// pause that may end it is under way.
     pub(super) them_pause: Option<u64>,
@@ -106,6 +110,8 @@ pub(crate) struct Engine {
     /// Things the user promised, oldest first.
     pub(super) promises: Vec<String>,
     pub(super) checklist: Vec<ChecklistItem>,
+    /// The meeting the user prepared, as it goes.
+    pub(super) tracker: PlanTracker,
     /// The other side's audio was heard at least once.
     pub(super) them_heard: bool,
     /// When the other side last started speaking, and when any sound was
@@ -191,6 +197,8 @@ impl Engine {
             last_heard: Instant::now(),
             pending_mine: Vec::new(),
             them_speaking: false,
+            me_speaking: false,
+            last_speech: Instant::now(),
             them_pause: None,
             pending_turn: None,
             next_turn: 1,
@@ -211,6 +219,7 @@ impl Engine {
             my_notes: Vec::new(),
             promises: Vec::new(),
             checklist: Vec::new(),
+            tracker: PlanTracker::default(),
             them_heard: false,
             them_last_heard: None,
             them_last_sound: None,
@@ -262,6 +271,7 @@ impl Engine {
         self.warm_up();
         self.start_audio();
         self.rebuild_checklist();
+        self.load_plan();
         self.read_calendar();
         let user_ended = loop {
             match incoming.recv_timeout(self.next_wait()) {
@@ -385,6 +395,7 @@ impl Engine {
             return;
         }
         self.knowledge_checked_at = Instant::now();
+        self.load_plan();
         let (documents, meetings) = self.knowledge_folders();
         let mut folders = vec![documents.as_path()];
         folders.extend(meetings.as_deref());
@@ -522,6 +533,7 @@ impl Engine {
                     (self.ui)(CopilotEvent::Brief(brief));
                 }
             }
+            EngineMsg::PlanRead { id, plan, reading } => self.handle_plan_read(id, &plan, reading),
             EngineMsg::Calendar(event) => self.handle_calendar(event),
             EngineMsg::ModelsLoaded(provider, models) => {
                 if provider == CopilotProvider::ChatgptSubscription {
@@ -625,6 +637,8 @@ impl Engine {
                 self.publish_speakers();
                 self.maybe_brief();
             }
+            CopilotAction::AskPlanned(index) => self.ask_planned(index),
+            CopilotAction::TickPlanned { index, done } => self.tick_planned(index, done),
             CopilotAction::KeepOpen => {}
             CopilotAction::End => return true,
         }
@@ -633,9 +647,14 @@ impl Engine {
 
     pub(super) fn update_settings(&mut self, settings: CopilotSettings) {
         let previous = std::mem::replace(&mut self.settings, settings);
-        if let Err(error) =
-            crate::copilot::store::save(&self.services.settings_path, &self.settings)
-        {
+        if previous.mode != self.settings.mode {
+            // Their own choice mid-call replaces the plan's and is kept.
+            self.tracker.saved_mode = None;
+        }
+        // The meeting type a plan brought is for this meeting only.
+        let mut saved = self.settings.clone();
+        saved.mode = self.tracker.saved_mode.unwrap_or(saved.mode);
+        if let Err(error) = crate::copilot::store::save(&self.services.settings_path, &saved) {
             tracing::error!(%error, "could not save copilot settings");
             (self.ui)(CopilotEvent::Notice("Settings could not be saved".into()));
         }
@@ -762,6 +781,8 @@ impl Engine {
         }
         self.evaluate_turn();
         self.maybe_request_insights();
+        self.maybe_read_plan();
+        self.maybe_prompt_plan();
         self.maybe_look_at_window();
         self.check_hearing();
         match self.session_over() {

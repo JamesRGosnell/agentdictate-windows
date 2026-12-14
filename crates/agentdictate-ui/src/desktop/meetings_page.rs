@@ -14,13 +14,15 @@ use crate::{
     OpenPromiseViewModel, PersonViewModel, Route, ThemeTokens, WorkspaceAction,
 };
 
-use super::{SettingsShell, gpui_color, single_line::single_line_clip};
+use super::{SettingsShell, gpui_color, meeting_prep, single_line::single_line_clip};
 
 /// What the Meetings page shows besides the meetings themselves.
 pub(super) struct MeetingsPageState {
     pub(super) feedback: Option<String>,
     pub(super) search_input: Option<Entity<InputState>>,
     pub(super) query: String,
+    pub(super) plan_input: Option<Entity<InputState>>,
+    pub(super) plan_editing: bool,
     pub(super) pending_destructive_action: Option<WorkspaceAction>,
 }
 
@@ -46,7 +48,17 @@ pub(super) fn surface(
         None => {
             let total = meetings.notes.len();
             let found = meetings.search(&state.query);
+            let preparable = !state.plan_editing && meetings.plan.is_none();
+            let plan = meeting_prep::card(
+                meetings.plan.clone(),
+                state.plan_editing,
+                state.plan_input,
+                theme,
+                cx,
+            );
             let extras = ListExtras {
+                plan,
+                preparable,
                 people: meetings.people(),
                 open: meetings.open_promises(),
                 trend: meetings.talk_trend(),
@@ -88,6 +100,10 @@ impl SettingsShell {
 /// What the list shows besides the meetings: who they were with, what is
 /// still owed, how the user has been speaking, and the latest answer.
 struct ListExtras {
+    /// The prepared meeting, or the box it is prepared in.
+    plan: Option<gpui::Div>,
+    /// Nothing is prepared, so the page offers to.
+    preparable: bool,
     people: Vec<PersonViewModel>,
     open: Vec<OpenPromiseViewModel>,
     trend: Option<String>,
@@ -112,6 +128,8 @@ fn list_view(
     cx: &mut Context<SettingsShell>,
 ) -> gpui::Div {
     let ListExtras {
+        plan,
+        preparable,
         people,
         open,
         trend,
@@ -330,16 +348,25 @@ fn list_view(
                         ),
                 )
                 .child(
-                    action_button(SharedString::from(open_folder_selector.clone()))
-                        .debug_selector(move || open_folder_selector)
-                        .small()
-                        .label("Open folder")
-                        .on_click(cx.listener(move |shell, _, _, cx| {
-                            shell.emit_workspace_action(open_folder.clone(), cx);
-                            cx.notify();
-                        })),
+                    h_flex()
+                        .flex_none()
+                        .gap_2()
+                        .when(preparable, |row| {
+                            row.child(meeting_prep::prepare_button(cx))
+                        })
+                        .child(
+                            action_button(SharedString::from(open_folder_selector.clone()))
+                                .debug_selector(move || open_folder_selector)
+                                .small()
+                                .label("Open folder")
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    shell.emit_workspace_action(open_folder.clone(), cx);
+                                    cx.notify();
+                                })),
+                        ),
                 ),
         )
+        .when_some(plan, |page, plan| page.child(plan))
         .when(total > 0, |page| {
             page.when_some(search_input, |page, input| {
                 page.child(

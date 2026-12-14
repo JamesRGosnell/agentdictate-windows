@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use agentdictate_core::{
     AnswerSource, AnswerStatus, ChecklistItem, CopilotAlert, CopilotEvent, CopilotInsights,
     CopilotSettings, CopilotShortcuts, FollowUp, Grounding, KnowledgeSummary, ListenState,
-    ModelChoice, RewriteStyle, Speaker, SpeakerLabels, TranscriptLine, VoiceNames,
+    MeetingPlan, ModelChoice, RewriteStyle, Speaker, SpeakerLabels, TranscriptLine, VoiceNames,
     researched_follow_up, split_grounding,
 };
 
@@ -76,6 +76,8 @@ pub struct AnswerCardModel {
     pub shown: usize,
     /// The style of the rewrite streaming in.
     pub rewriting: Option<RewriteStyle>,
+    /// It is a question the user prepared, put on the bar to say now.
+    pub planned: bool,
 }
 
 impl AnswerCardModel {
@@ -201,6 +203,10 @@ pub struct CopilotViewModel {
     /// Things the user has promised during the meeting.
     pub promises: Vec<String>,
     pub checklist: Vec<ChecklistItem>,
+    /// The questions the user prepared, as the meeting answers them.
+    pub plan: Option<Box<MeetingPlan>>,
+    /// The line suggested while the panel was open, until things move on.
+    pub plan_next: Option<String>,
     /// Something that needs the user's eye, until dismissed.
     pub alert: Option<CopilotAlert>,
     /// What earlier meetings say about the people on the call.
@@ -249,6 +255,8 @@ impl CopilotViewModel {
             translations: HashMap::new(),
             promises: Vec::new(),
             checklist: Vec::new(),
+            plan: None,
+            plan_next: None,
             alert: None,
             brief: None,
             notes_quiet: false,
@@ -262,6 +270,22 @@ impl CopilotViewModel {
             self.checklist.iter().filter(|item| item.done).count(),
             self.checklist.len(),
         )
+    }
+
+    /// How many prepared questions are still unanswered.
+    #[must_use]
+    pub fn questions_left(&self) -> usize {
+        self.plan.as_ref().map_or(0, |plan| {
+            let (done, total) = plan.progress();
+            total - done
+        })
+    }
+
+    /// Takes away prepared questions shown on the bar, other than `keep`:
+    /// once said or passed over, the list of questions is where they stand.
+    pub fn drop_planned(&mut self, keep: Option<u64>) {
+        self.answers
+            .retain(|answer| !answer.planned || Some(answer.id) == keep);
     }
 
     /// Answers still being written, other than the newest.
@@ -451,10 +475,41 @@ impl CopilotViewModel {
                     versions: Vec::new(),
                     shown: 0,
                     rewriting: None,
+                    planned: false,
                 });
                 if self.answers.len() > 30 {
                     self.answers.remove(0);
                 }
+            }
+            CopilotEvent::PlanPrompt {
+                id,
+                label,
+                follow_up,
+                line,
+                requested,
+            } => {
+                let title = format!(
+                    "{} \u{00b7} {label}",
+                    if follow_up { "Follow up" } else { "Ask" }
+                );
+                self.answers.push(AnswerCardModel {
+                    id,
+                    title,
+                    body: String::new(),
+                    instant: line.clone(),
+                    instant_raw: line,
+                    grounding: None,
+                    instant_active: false,
+                    status: AnswerStatus::Done,
+                    sources: Vec::new(),
+                    used_screen: false,
+                    model: String::new(),
+                    automatic: !requested,
+                    versions: Vec::new(),
+                    shown: 0,
+                    rewriting: None,
+                    planned: true,
+                });
             }
             CopilotEvent::AnswerStatus { id, status } => {
                 if let Some(answer) = self.answer_mut(id) {
@@ -569,6 +624,10 @@ impl CopilotViewModel {
             }
             CopilotEvent::Promises(promises) => self.promises = promises,
             CopilotEvent::Checklist(checklist) => self.checklist = checklist,
+            CopilotEvent::Plan(plan) => {
+                self.plan = plan;
+                self.plan_next = None;
+            }
             CopilotEvent::Alert(alert) => self.alert = Some(alert),
             CopilotEvent::Brief(brief) => self.brief = Some(brief),
             CopilotEvent::Exit => return CopilotEffect::Exit,

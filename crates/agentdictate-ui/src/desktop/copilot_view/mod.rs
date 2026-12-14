@@ -258,6 +258,24 @@ impl CopilotWindow {
     }
 
     pub fn apply(&mut self, event: CopilotEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let event = match event {
+            // A question nobody picked waits for a free bar: never over a
+            // line being said, something being read, or a hidden copilot.
+            CopilotEvent::PlanPrompt {
+                line,
+                requested: false,
+                ..
+            } if self.prompting.is_some() || self.panel_open || self.typing || !self.visible => {
+                self.model.plan_next = Some(line);
+                cx.notify();
+                return;
+            }
+            event => event,
+        };
+        let planned = match &event {
+            CopilotEvent::PlanPrompt { id, .. } => Some(*id),
+            _ => None,
+        };
         let had_notice = self.model.notice.clone();
         let settings_event = matches!(event, CopilotEvent::Settings(_));
         let answer_started = match &event {
@@ -321,6 +339,9 @@ impl CopilotWindow {
             } else {
                 self.start_prompting(id);
             }
+        }
+        if let Some(id) = planned {
+            self.start_prompting(id);
         }
         self.update_line();
         if !corrected
@@ -456,6 +477,7 @@ impl CopilotWindow {
     }
 
     fn start_prompting(&mut self, answer: u64) {
+        self.model.drop_planned(Some(answer));
         if self.prompting.is_none() {
             if self.morph.is_none()
                 && let Some(bar) = self.shape.borrow().bar
@@ -488,6 +510,7 @@ impl CopilotWindow {
     fn stop_prompting(&mut self, cx: &mut Context<Self>) {
         if self.prompting.take().is_some() {
             self.morph = Some(Instant::now());
+            self.model.drop_planned(None);
             // An alert raised meanwhile waited for the line to be said.
             if self.model.alert.is_some() {
                 self.show_alert(cx);
@@ -502,6 +525,18 @@ impl CopilotWindow {
             .as_ref()
             .and_then(|prompting| prompting.prompter.cue())
             .map(|cue| cue.phrase)
+    }
+
+    /// The prepared question the panel suggests, if any.
+    #[cfg(feature = "test-support")]
+    pub fn suggested_question(&self) -> Option<String> {
+        self.model.plan_next.clone()
+    }
+
+    /// How many answers the panel holds.
+    #[cfg(feature = "test-support")]
+    pub fn answers_shown(&self) -> usize {
+        self.model.answers.len()
     }
 
     /// Moves the line to say along with the words just heard.
@@ -599,6 +634,7 @@ impl CopilotWindow {
             && !self.model.ending
             && self.model.notes_path.is_none()
             && self.model.answers.is_empty()
+            && self.model.plan.is_none()
             && insights.topic.is_empty()
             && insights.summary.is_empty()
             && insights.question.is_none()

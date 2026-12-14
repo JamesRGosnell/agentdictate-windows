@@ -52,6 +52,7 @@ impl SettingsShell {
             action,
             WorkspaceAction::CreateReplacement { .. } | WorkspaceAction::UpdateReplacement { .. }
         );
+        let prepares = matches!(action, WorkspaceAction::PrepareMeeting { .. });
         self.routes.pending_destructive_action = None;
         self.workspace_actions.in_flight = true;
         self.clear_route_feedback_for(feedback_route);
@@ -71,6 +72,9 @@ impl SettingsShell {
                                 shell.clear_route_feedback_for(feedback_route);
                                 if let Some(done) = done {
                                     shell.set_route_feedback_for(feedback_route, done);
+                                }
+                                if prepares {
+                                    shell.routes.plan_editing = false;
                                 }
                                 if closes_editor {
                                     shell.routes.replacement_editor = None;

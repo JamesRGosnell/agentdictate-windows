@@ -61,6 +61,50 @@ it to end the session. A session also ends on its own, with its wrap-up and
 notes, a minute after the meeting it detected is over and the line goes quiet,
 or after 15 minutes in which no one speaks.
 
+## Prepare for a meeting
+
+On the **Meetings** page of the AgentDictate window, choose **Prepare for a
+meeting** and paste whatever you have: your questions, notes, or a brief
+someone wrote for you, with who the meeting is with and what you need to
+decide. Choose **Prepare**. Your instant model turns it into a list of
+questions, the facts each one needs before its answer is clear, and the
+meeting type. Check the list, and **Edit** the text if something is off.
+
+Then start the copilot in the meeting as usual:
+
+- **It tracks every question.** The bar shows how many are answered, such as
+  **2/6**; click it for the list. A question is **answered** only once they
+  gave something specific for each fact it needs. A vague reply ("it depends",
+  "very affordable") leaves it **still unclear**, with what is missing. They
+  can answer a question you have not asked yet, or several at once.
+- **It prompts you at a pause.** When both sides are quiet, the bar shows the
+  line to say next: **Follow up** presses on the gap in what they just said,
+  and **Ask** raises the question that fits the conversation best, not simply
+  the next number. It stays quiet while they explain, when they are waiting
+  for your reply, and when you have just asked something. When they are
+  wrapping up, it gives the open question that matters most. Prompts come even
+  when answers are set to **When I ask**, and at most every 20 seconds.
+- **You stay in charge.** Click a question in the panel to put it on the bar
+  now, or its circle to tick it yourself. While the panel is open, suggestions
+  appear there under **Ask next** instead of on the bar. Ending the meeting
+  says how many questions are still open.
+- **Ask AI knows the plan.** Its lines draw on your questions and what has
+  been learned so far.
+- **The notes answer them.** The wrap-up lists each question with its answer
+  or what is still unclear, then **Where this leaves you** for the decision
+  you described. The follow-up email asks for what is missing.
+
+The plan is for one meeting. If the conversation turns out to be a different
+one, the copilot leaves the plan alone and keeps it for later. Its meeting type
+replaces your saved one for that meeting only. The plan is kept, with what was
+learned, until you replace or **Clear** it; a later meeting does not use it
+again unless you **Edit** and **Prepare** it anew. It is stored in
+`%LOCALAPPDATA%\AgentDictate\meeting-plan.json`.
+
+`agentdictate copilot --plan prep.txt [call.txt] [--engine=claude:sonnet]`
+shows what would be prepared from a text file and, given a script of `Me:` and
+`Them:` lines, what would be tracked and prompted after each.
+
 ## Shortcuts
 
 | Shortcut | Action |
@@ -375,7 +419,7 @@ speech is uploaded at each pause as before.
 **Thinking time**, under Advanced, Answers, sets how much the researched model
 reasons before answering. Fast is recommended during live calls.
 
-**Meeting type** (General, Sales call, Job interview, Hiring, Lecture,
+**Meeting type** (General, Sales call, Vendor call for when you are the buyer, Job interview, Hiring, Lecture,
 Negotiation) tunes how answers are framed. Add your role, company, product,
 and goals in **About you**, and standing rules in **Custom instructions**,
 under Advanced, Answers.

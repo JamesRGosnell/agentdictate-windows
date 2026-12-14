@@ -1193,6 +1193,7 @@ fn meetings_model(selected: bool) -> ShellViewModel {
             notes: vec![note],
             selected: detail,
             answer: None,
+            plan: None,
         },
         ..WorkspaceViewModel::default()
     })
@@ -2496,4 +2497,96 @@ fn the_copilots_link_opens_settings_on_its_tab(cx: &mut TestAppContext) {
     let mut harness = Harness::open_connected(cx, Arc::new(Mutex::new(Vec::new())));
     assert!(harness.has("settings-group-copilot"));
     assert!(!harness.has("settings-group-dictation"));
+}
+
+#[gpui::test]
+fn a_meeting_is_prepared_from_pasted_questions(cx: &mut TestAppContext) {
+    let mut prepared = meetings_model(false).workspace;
+    prepared.meetings.plan = Some(agentdictate_core::MeetingPlan {
+        id: "a".into(),
+        title: "Vanta call".into(),
+        source: "1. What does it cost?".into(),
+        questions: vec![agentdictate_core::PlannedQuestion {
+            label: "Cost".into(),
+            ask: "What does it cost?".into(),
+            needs: vec!["Year 1 total".into()],
+            ..agentdictate_core::PlannedQuestion::default()
+        }],
+        ..agentdictate_core::MeetingPlan::default()
+    });
+    let empty = meetings_model(false).workspace;
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&actions);
+    test_support::initialize(cx);
+    let model = meetings_model(false);
+    let shell_slot = Rc::new(RefCell::new(None));
+    let window_slot = Rc::clone(&shell_slot);
+    let window = cx.update(|cx| {
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(1_100.), px(900.)),
+                ))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let shell = cx.new(|cx| {
+                    SettingsShell::connected_with_workspace_actions(
+                        model,
+                        agentdictate_core::Settings::default(),
+                        false,
+                        Arc::new(|_| Ok(())),
+                        Arc::new(move |action| {
+                            let clears = action == WorkspaceAction::ClearMeetingPlan;
+                            captured.lock().unwrap().push(action);
+                            Ok(if clears {
+                                empty.clone()
+                            } else {
+                                prepared.clone()
+                            })
+                        }),
+                        window,
+                        cx,
+                    )
+                });
+                *window_slot.borrow_mut() = Some(shell.clone());
+                let frame = cx.new(|_| AgentDictateWindowFrame::new(shell));
+                cx.new(|cx| Root::new(frame, window, cx))
+            },
+        )
+        .expect("headless settings window opens")
+    });
+    let shell = shell_slot.borrow_mut().take().expect("shell is captured");
+    let cx = VisualTestContext::from_window(*window.deref(), cx).into_mut();
+    cx.run_until_parked();
+    let mut harness = Harness { shell, cx };
+    harness.click("meeting-plan-new");
+    assert!(harness.has("meeting-plan-editor"));
+    // Nothing pasted asks for nothing.
+    harness.click("meeting-plan-save");
+    assert!(actions.lock().unwrap().is_empty());
+    assert!(harness.has("meetings-feedback"));
+    harness.click("meeting-plan-cancel");
+    harness.click("meeting-plan-new");
+    harness.cx.simulate_input("1. What does it cost?");
+    harness.cx.run_until_parked();
+    harness.click("meeting-plan-save");
+    assert_eq!(
+        actions.lock().unwrap().as_slice(),
+        [WorkspaceAction::PrepareMeeting {
+            text: "1. What does it cost?".to_owned()
+        }]
+    );
+    assert!(harness.has("meeting-plan"));
+    assert!(harness.has("meeting-plan-question-0"));
+    harness.click("meeting-plan-clear");
+    assert_eq!(
+        actions.lock().unwrap().last(),
+        Some(&WorkspaceAction::ClearMeetingPlan)
+    );
+    let plan = harness.shell.read_with(harness.cx, |shell, _| {
+        shell.view_model().workspace.meetings.plan.clone()
+    });
+    assert_eq!(plan, None);
 }

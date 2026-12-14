@@ -61,6 +61,8 @@ pub enum WorkspaceError {
     MeetingsUnavailable(std::io::Error),
     #[error("{0}")]
     MeetingsAsk(String),
+    #[error("the meeting was not prepared. {0}")]
+    MeetingPlan(String),
     #[error("the email was not written. {0}")]
     MeetingsEmail(String),
     #[error("the meeting was not sent. {0}")]
@@ -96,6 +98,18 @@ pub struct LeadlordLink {
     pub send: MeetingSender,
 }
 
+/// Turns pasted questions into a meeting plan.
+pub type MeetingPreparer =
+    Arc<dyn Fn(&str) -> Result<agentdictate_core::MeetingPlan, String> + Send + Sync>;
+
+/// Prepares the next meeting: where its plan is kept, and how pasted
+/// questions are turned into one.
+#[derive(Clone)]
+pub struct MeetingPlanner {
+    pub path: PathBuf,
+    pub prepare: MeetingPreparer,
+}
+
 pub struct WorkspaceClient {
     runtime_directory: PathBuf,
     meetings_dir: Option<PathBuf>,
@@ -103,6 +117,7 @@ pub struct WorkspaceClient {
     asker: Option<MeetingsAsker>,
     email_writer: Option<MeetingEmailWriter>,
     leadlord: Option<LeadlordLink>,
+    planner: Option<MeetingPlanner>,
     next_request_id: AtomicU64,
     request_gate: Mutex<()>,
     state: Mutex<WorkspaceClientState>,
@@ -126,6 +141,7 @@ impl WorkspaceClient {
             asker: None,
             email_writer: None,
             leadlord: None,
+            planner: None,
             next_request_id: AtomicU64::new(10_000),
             request_gate: Mutex::new(()),
             state: Mutex::new(WorkspaceClientState {
@@ -163,6 +179,11 @@ impl WorkspaceClient {
         self.email_writer = Some(Arc::new(move |notes| {
             crate::copilot::write_follow_up(&email_paths, notes)
         }));
+        let plan_paths = paths.clone();
+        self = self.with_meeting_planner(MeetingPlanner {
+            path: crate::copilot::meeting_plan_path(&paths),
+            prepare: Arc::new(move |text| crate::copilot::prepare_meeting(&plan_paths, text)),
+        });
         self.asker = Some(Arc::new(move |question| {
             crate::copilot::ask_meetings(&paths, question)
         }));
@@ -181,6 +202,22 @@ impl WorkspaceClient {
     pub fn with_meeting_email_writer(mut self, writer: MeetingEmailWriter) -> Self {
         self.email_writer = Some(writer);
         self
+    }
+
+    /// Prepares meetings with `planner`.
+    #[must_use]
+    pub fn with_meeting_planner(mut self, planner: MeetingPlanner) -> Self {
+        if let Ok(state) = self.state.get_mut() {
+            state.meetings.plan = crate::copilot::load_meeting_plan(&planner.path);
+        }
+        self.planner = Some(planner);
+        self
+    }
+
+    fn planner(&self) -> Result<&MeetingPlanner, WorkspaceError> {
+        self.planner.as_ref().ok_or_else(|| {
+            WorkspaceError::MeetingPlan("Preparing is not available here.".to_owned())
+        })
     }
 
     /// Sends saved meetings to Leadlord HQ through `link`.
@@ -208,6 +245,11 @@ impl WorkspaceClient {
     }
 
     fn rescan_meetings(&self) -> Result<(), WorkspaceError> {
+        // The copilot records how far a meeting got in its plan.
+        if let Some(planner) = &self.planner {
+            let plan = crate::copilot::load_meeting_plan(&planner.path);
+            self.lock_state()?.meetings.plan = plan;
+        }
         let Some(folder) = &self.meetings_dir else {
             return Ok(());
         };
@@ -287,6 +329,18 @@ impl WorkspaceClient {
                 let answer = asker(&question).map_err(WorkspaceError::MeetingsAsk)?;
                 self.lock_state()?.meetings.answer =
                     Some(agentdictate_ui::MeetingsAnswer { question, answer });
+            }
+            WorkspaceAction::PrepareMeeting { text } => {
+                let planner = self.planner()?;
+                let plan = (planner.prepare)(&text).map_err(WorkspaceError::MeetingPlan)?;
+                crate::copilot::save_meeting_plan(&planner.path, &plan)
+                    .map_err(|error| WorkspaceError::MeetingPlan(error.to_string()))?;
+                self.lock_state()?.meetings.plan = Some(plan);
+            }
+            WorkspaceAction::ClearMeetingPlan => {
+                crate::copilot::clear_meeting_plan(&self.planner()?.path)
+                    .map_err(|error| WorkspaceError::MeetingPlan(error.to_string()))?;
+                self.lock_state()?.meetings.plan = None;
             }
             WorkspaceAction::SetMeetingPromise { id, index, done } => {
                 let folder = folder.ok_or(WorkspaceError::MeetingNotFound)?;
@@ -374,6 +428,8 @@ impl WorkspaceClient {
                 | WorkspaceAction::SendMeetingToLeadlord { .. }
                 | WorkspaceAction::DeleteMeeting { .. }
                 | WorkspaceAction::AskMeetings { .. }
+                | WorkspaceAction::PrepareMeeting { .. }
+                | WorkspaceAction::ClearMeetingPlan
                 | WorkspaceAction::SetMeetingPromise { .. }
         ) {
             return self.perform_meetings(action);
@@ -542,6 +598,8 @@ impl WorkspaceClient {
             | WorkspaceAction::SendMeetingToLeadlord { .. }
             | WorkspaceAction::DeleteMeeting { .. }
             | WorkspaceAction::AskMeetings { .. }
+            | WorkspaceAction::PrepareMeeting { .. }
+            | WorkspaceAction::ClearMeetingPlan
             | WorkspaceAction::SetMeetingPromise { .. } => {
                 unreachable!("handled above")
             }
@@ -1061,6 +1119,56 @@ mod tests {
             }),
             Err(WorkspaceError::MeetingNotFound)
         ));
+    }
+
+    #[test]
+    fn a_meeting_is_prepared_kept_and_cleared() {
+        let folder = tempdir().unwrap();
+        let path = folder.path().join("meeting-plan.json");
+        let planner = MeetingPlanner {
+            path: path.clone(),
+            prepare: Arc::new(|text| {
+                if text.contains('?') {
+                    Ok(agentdictate_core::MeetingPlan {
+                        id: "a".into(),
+                        source: text.to_owned(),
+                        questions: vec![agentdictate_core::PlannedQuestion::default()],
+                        ..agentdictate_core::MeetingPlan::default()
+                    })
+                } else {
+                    Err("No questions were found.".to_owned())
+                }
+            }),
+        };
+        let client =
+            WorkspaceClient::new(folder.path().join("runtime"), WorkspaceSnapshot::default())
+                .with_meeting_planner(planner);
+        let prepare = |text: &str| {
+            client.perform(WorkspaceAction::PrepareMeeting {
+                text: text.to_owned(),
+            })
+        };
+        assert!(
+            prepare("What is it all in?")
+                .unwrap()
+                .meetings
+                .plan
+                .is_some()
+        );
+        // A failure keeps the plan there was.
+        assert_eq!(
+            prepare("hello").unwrap_err().to_string(),
+            "the meeting was not prepared. No questions were found."
+        );
+        // Progress the copilot recorded shows when the page is opened.
+        let mut plan = crate::copilot::load_meeting_plan(&path).unwrap();
+        assert!(plan.tick(0, true));
+        crate::copilot::save_meeting_plan(&path, &plan).unwrap();
+        let view = client.perform(WorkspaceAction::RefreshMeetings).unwrap();
+        assert_eq!(view.meetings.plan.unwrap().progress(), (1, 1));
+        let view = client.perform(WorkspaceAction::ClearMeetingPlan).unwrap();
+        assert!(view.meetings.plan.is_none());
+        assert!(!path.exists());
     }
 
     #[test]

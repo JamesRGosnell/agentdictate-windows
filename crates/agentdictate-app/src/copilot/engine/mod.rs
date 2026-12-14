@@ -8,6 +8,7 @@
 mod answers;
 mod audio;
 mod insights;
+mod plan;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -21,7 +22,7 @@ use std::sync::Arc;
 
 use agentdictate_core::{
     CallView, CopilotAction, CopilotEvent, CopilotInsights, CopilotProvider, CopilotSettings,
-    MeetingNotes, ModelChoice, Speaker,
+    MeetingNotes, ModelChoice, PlanReading, Speaker,
 };
 
 use super::knowledge::Knowledge;
@@ -254,6 +255,13 @@ pub(crate) enum EngineMsg {
     SelfChecked(Option<String>),
     /// What to know about the people on the call, from earlier meetings.
     BriefReady(Option<String>),
+    /// Where the prepared questions stand; `None` when the reading failed.
+    PlanRead {
+        id: u64,
+        /// The plan that was read, which may have been replaced since.
+        plan: String,
+        reading: Option<PlanReading>,
+    },
     /// The calendar's meeting for now, if it has one.
     Calendar(Option<super::calendar::CalendarEvent>),
 }

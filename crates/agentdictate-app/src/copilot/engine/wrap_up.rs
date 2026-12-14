@@ -5,8 +5,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use agentdictate_core::{
-    CopilotAction, CopilotEffort, CopilotEvent, EmailDraft, NotesExtras, Scorecard, SpeakerLabels,
-    meeting_notes_with, notes_prompt, parse_meeting_notes, render_transcript, split_follow_up,
+    CopilotAction, CopilotEffort, CopilotEvent, EmailDraft, MeetingPlan, NotesExtras, Scorecard,
+    SpeakerLabels, meeting_notes_with, notes_prompt, parse_meeting_notes, plan_notes_instruction,
+    render_transcript, split_follow_up,
 };
 
 use crate::copilot::journal;
@@ -210,6 +211,14 @@ impl Engine {
         }
     }
 
+    /// The plan, when this was the meeting it was made for.
+    fn plan_for_notes(&self) -> Option<&MeetingPlan> {
+        self.tracker
+            .plan
+            .as_ref()
+            .filter(|_| self.tracker.fits == Some(true))
+    }
+
     fn summarize(&self) -> Option<String> {
         if self.transcript.len() < 3 {
             return None;
@@ -230,6 +239,9 @@ impl Engine {
                 ));
             }
             user.push_str("</my_notes>");
+        }
+        if let Some(plan) = self.plan_for_notes() {
+            user.push_str(&format!("\n\n{}", plan_notes_instruction(plan)));
         }
         let name = self.user_name();
         if !name.is_empty() {
@@ -366,11 +378,13 @@ My name is {name}. Sign the follow-up email with it."
             scorecard: Scorecard::measure(&self.transcript).markdown(),
             invited: self.people(),
         };
+        // Without a summary, what was learned live stands in for it.
+        let questions = self.plan_for_notes().map(MeetingPlan::markdown);
         let markdown = meeting_notes_with(
             &title,
             &started.format("%Y-%m-%d %H:%M").to_string(),
             self.elapsed_ms(),
-            summary,
+            summary.or(questions.as_deref()),
             &self.transcript,
             &self.roster.names(),
             &answers,

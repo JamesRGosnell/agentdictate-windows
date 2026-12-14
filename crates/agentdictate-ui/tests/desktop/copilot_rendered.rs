@@ -12,8 +12,8 @@ use std::{
 
 use agentdictate_core::{
     AlertKind, AnswerStatus, ChecklistItem, CopilotAction, CopilotAlert, CopilotEvent,
-    CopilotInsights, CopilotMode, CopilotSettings, KnowledgeSummary, ListenState, QuickAction,
-    RewriteStyle, Situation, Speaker, TranscriptLine,
+    CopilotInsights, CopilotMode, CopilotSettings, KnowledgeSummary, ListenState, MeetingPlan,
+    PlannedQuestion, PlannedState, QuickAction, RewriteStyle, Situation, Speaker, TranscriptLine,
 };
 use agentdictate_ui::{
     COPILOT_SETTINGS_LINK, CopilotShape, CopilotViewModel, CopilotWindow, CopilotWindowHost,
@@ -1214,4 +1214,103 @@ fn typed_notes_and_translations_show_in_the_transcript(cx: &mut TestAppContext) 
     });
     assert!(harness.has("copilot-translation"));
     assert!(harness.has("copilot-note"));
+}
+
+fn prepared_plan() -> Box<MeetingPlan> {
+    let question = |label: &str, ask: &str| PlannedQuestion {
+        label: label.into(),
+        ask: ask.into(),
+        ..PlannedQuestion::default()
+    };
+    let mut plan = MeetingPlan {
+        id: "a".into(),
+        title: "Vanta call".into(),
+        questions: vec![
+            question("Real cost", "What would we pay, all in, for two years?"),
+            question("Exit", "What do we keep if we leave?"),
+        ],
+        ..MeetingPlan::default()
+    };
+    plan.questions[0].state = PlannedState::Partial;
+    plan.questions[0].learned = "Year one is $12,000".into();
+    plan.questions[0].missing = "the price in year two".into();
+    Box::new(plan)
+}
+
+fn plan_prompt(id: u64, line: &str, requested: bool) -> CopilotEvent {
+    CopilotEvent::PlanPrompt {
+        id,
+        label: "Real cost".into(),
+        follow_up: true,
+        line: line.into(),
+        requested,
+    }
+}
+
+#[gpui::test]
+fn a_prepared_question_goes_on_the_bar_and_leaves_no_answer_behind(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    assert!(!harness.has("copilot-plan-progress"));
+    harness.send(CopilotEvent::Plan(Some(prepared_plan())));
+    assert!(harness.has("copilot-plan-progress"));
+    harness.send(plan_prompt(1, "And what does year two look like?", false));
+    assert_eq!(
+        harness.prompted().as_deref(),
+        Some("And what does year two look like?")
+    );
+    assert!(harness.has("copilot-planned-mark"));
+    assert!(!harness.has("copilot-plan"), "the panel stays closed");
+    harness.click("copilot-dismiss");
+    assert_eq!(harness.prompted(), None);
+    let answers = harness
+        .view
+        .read_with(harness.cx, |view, _| view.answers_shown());
+    assert_eq!(answers, 0);
+}
+
+#[gpui::test]
+fn a_prepared_question_never_takes_over_what_is_being_read_or_said(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    harness.send(CopilotEvent::Plan(Some(prepared_plan())));
+    harness.send(plan_prompt(1, "First question to say out loud?", true));
+    harness.send(plan_prompt(2, "Second question?", false));
+    assert_eq!(
+        harness.prompted().as_deref(),
+        Some("First question to say out loud?")
+    );
+    harness.click("copilot-dismiss");
+    // With the panel open the suggestion joins the questions there.
+    harness.click("copilot-plan-progress");
+    harness.send(plan_prompt(3, "Third question?", false));
+    assert!(harness.has("copilot-plan"));
+    assert!(harness.has("copilot-plan-next"));
+    assert_eq!(harness.prompted(), None);
+    // Things moved on: the suggestion goes with the next reading.
+    harness.send(CopilotEvent::Plan(Some(prepared_plan())));
+    let next = harness
+        .view
+        .read_with(harness.cx, |view, _| view.suggested_question());
+    assert_eq!(next, None);
+    // One the user picks shows whatever is open.
+    harness.send(plan_prompt(4, "Picked question?", true));
+    assert_eq!(harness.prompted().as_deref(), Some("Picked question?"));
+}
+
+#[gpui::test]
+fn prepared_questions_are_asked_and_ticked_from_the_panel(cx: &mut TestAppContext) {
+    let mut harness = Harness::open_with(cx, CopilotSettings::default());
+    harness.send(CopilotEvent::Plan(Some(prepared_plan())));
+    harness.click("copilot-plan-progress");
+    harness.click("copilot-plan-ask-1");
+    harness.click("copilot-plan-tick-0");
+    assert_eq!(
+        harness.actions(),
+        [
+            CopilotAction::AskPlanned(1),
+            CopilotAction::TickPlanned {
+                index: 0,
+                done: true
+            }
+        ]
+    );
 }

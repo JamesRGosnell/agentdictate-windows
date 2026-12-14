@@ -55,6 +55,8 @@ enum RoutePageModel {
         feedback: Option<String>,
         search_input: Option<Entity<InputState>>,
         query: String,
+        plan_input: Option<Entity<InputState>>,
+        plan_editing: bool,
         pending_destructive_action: Option<WorkspaceAction>,
     },
     Replacements {
@@ -87,6 +89,8 @@ impl RoutePageModel {
                 feedback: shell.routes.entry(Route::Meetings).feedback.clone(),
                 search_input: shell.routes.meetings_search_input.clone(),
                 query: shell.routes.meetings_query.clone(),
+                plan_input: shell.routes.plan_input.clone(),
+                plan_editing: shell.routes.plan_editing,
                 pending_destructive_action: shell.routes.pending_destructive_action.clone(),
             },
             Route::Replacements => Self::Replacements {
@@ -167,6 +171,8 @@ impl RoutePageModel {
                 feedback,
                 search_input,
                 query,
+                plan_input,
+                plan_editing,
                 pending_destructive_action,
             } => meetings_page::surface(
                 *meetings,
@@ -174,6 +180,8 @@ impl RoutePageModel {
                     feedback,
                     search_input,
                     query,
+                    plan_input,
+                    plan_editing,
                     pending_destructive_action,
                 },
                 theme,

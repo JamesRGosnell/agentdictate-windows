@@ -8,9 +8,9 @@ use agentdictate_core::{
     AnswerStatus, BrainSource, CopilotEffort, CopilotEvent, CopilotProvider, CopilotSettings,
     Grounding, INSTANT_GUIDANCE, QuickAction, RewriteEngine, RewriteStyle, Speaker, WrittenChoice,
     answer_system_prompt, answer_user_prompt, call_state_context, combined_answer,
-    detected_question_instruction, only_listening, render_transcript, researched_guidance,
-    rewrite_instruction, split_grounding, turn_candidate, turn_likely_question,
-    typed_question_instruction, written_answer_instruction, written_choice,
+    detected_question_instruction, only_listening, plan_context, render_transcript,
+    researched_guidance, rewrite_instruction, split_grounding, turn_candidate,
+    turn_likely_question, typed_question_instruction, written_answer_instruction, written_choice,
 };
 
 use crate::copilot::providers::{AnswerRequest, complete};
@@ -550,7 +550,12 @@ impl Engine {
                 | AnswerKind::Detected { .. }
                 | AnswerKind::Typed(_)
         ) {
-            call_state_context(&self.insights.cue, &self.checklist)
+            let state = call_state_context(&self.insights.cue, &self.checklist);
+            match self.tracker.active() {
+                Some(plan) if state.is_empty() => plan_context(plan),
+                Some(plan) => format!("{}\n\n{state}", plan_context(plan)),
+                None => state,
+            }
         } else {
             String::new()
         };

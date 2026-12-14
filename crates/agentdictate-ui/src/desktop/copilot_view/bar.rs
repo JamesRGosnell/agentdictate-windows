@@ -128,6 +128,8 @@ impl CopilotWindow {
                     .into_any_element(),
             };
         let panel_open = self.panel_open;
+        let questions = self.model.plan.as_ref().map(|plan| plan.progress());
+        let left = self.model.questions_left();
         // When answers come only on request, Ask AI is tinted as the way to
         // get one.
         let on_demand = !self.model.settings.auto_answer;
@@ -170,6 +172,27 @@ impl CopilotWindow {
                         this.act(CopilotAction::ToggleListening);
                     })),
             )
+            .when_some(questions, |controls, (done, total)| {
+                controls.child(
+                    bar_button("copilot-plan-progress")
+                        .debug_selector(|| "copilot-plan-progress".to_owned())
+                        .child(icon(
+                            "check",
+                            12.,
+                            if done == total { ACCENT } else { MUTED },
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(color(MUTED))
+                                .child(format!("{done}/{total}")),
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.open_panel();
+                            cx.notify();
+                        })),
+                )
+            })
             .child(divider())
             .child(
                 bar_button("copilot-assist")
@@ -254,7 +277,11 @@ impl CopilotWindow {
                     .text_color(color(DANGER))
                     .bg(color(0xf8717122))
                     .child(icon("x", 12., DANGER))
-                    .child("End meeting?")
+                    .child(match left {
+                        0 => "End meeting?".to_owned(),
+                        1 => "1 question open. End?".to_owned(),
+                        left => format!("{left} questions open. End?"),
+                    })
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.end_armed_at = None;
                         this.act(CopilotAction::End);
@@ -426,6 +453,9 @@ impl CopilotWindow {
         });
         let corrected = answer.is_some_and(AnswerCardModel::is_corrected);
         let grounding = answer.and_then(|answer| answer.grounding);
+        let planned = answer
+            .filter(|answer| answer.planned)
+            .map(|answer| answer.title.clone());
         let phrase = cue.as_ref().map_or(0, |cue| cue.index);
         let text = match cue {
             Some(cue) => {
@@ -517,7 +547,11 @@ impl CopilotWindow {
                                     mark.text_color(color(WARNING)).child("Corrected")
                                 }
                                 Some(grounding) => mark.child(grounding_mark(grounding)),
-                                None => mark,
+                                None => mark.when_some(planned, |mark, planned| {
+                                    mark.debug_selector(|| "copilot-planned-mark".to_owned())
+                                        .text_color(color(ACCENT))
+                                        .child(planned)
+                                }),
                             },
                         ),
                     ),

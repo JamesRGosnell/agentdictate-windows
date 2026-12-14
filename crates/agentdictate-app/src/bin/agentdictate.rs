@@ -198,6 +198,25 @@ fn run() -> anyhow::Result<()> {
                 anyhow::ensure!(failures == 0, "the meeting window could not be read");
                 Ok(())
             }
+            Some("--plan") => {
+                // A subscription in place of the saved engine, to try this
+                // without spending an API key.
+                let engine = args.iter().find_map(|arg| arg.strip_prefix("--engine="));
+                let mut files = args[2..]
+                    .iter()
+                    .filter(|arg| !arg.starts_with("--"))
+                    .map(std::path::Path::new);
+                let prep = files.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "usage: agentdictate copilot --plan <prep.txt> [call.txt] [--engine=claude:sonnet]"
+                    )
+                })?;
+                let failures = agentdictate_app::run_copilot_plan(prep, files.next(), engine)?;
+                if failures > 0 {
+                    anyhow::bail!("{failures} replies could not be read");
+                }
+                Ok(())
+            }
             Some("--drill") => {
                 let stress = args.iter().any(|arg| arg == "--stress");
                 let persona = args

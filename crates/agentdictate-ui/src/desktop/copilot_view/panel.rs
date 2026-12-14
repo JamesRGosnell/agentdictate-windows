@@ -2,7 +2,9 @@
 
 use std::rc::Rc;
 
-use agentdictate_core::{AlertKind, CopilotAction, ListenState, QuickAction, Situation};
+use agentdictate_core::{
+    AlertKind, CopilotAction, ListenState, PlannedState, QuickAction, Situation,
+};
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent, Window,
     div, prelude::*, px, rems,
@@ -172,6 +174,130 @@ impl CopilotWindow {
                             )
                     }),
                 )),
+        )
+    }
+
+    /// The questions the user prepared: what each has been answered with,
+    /// or what is still missing. A question can be put on the bar with a
+    /// click, and its mark ticks it by hand.
+    fn render_plan(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let plan = self.model.plan.as_ref()?;
+        let (done, total) = plan.progress();
+        let rows = plan.questions.iter().enumerate().map(|(index, question)| {
+            let answered = question.state == PlannedState::Answered;
+            let partial = question.state == PlannedState::Partial;
+            let detail = match question.state {
+                PlannedState::Answered => question.learned.clone(),
+                PlannedState::Partial if !question.missing.is_empty() => {
+                    format!("Still unclear: {}", question.missing)
+                }
+                PlannedState::Partial => question.learned.clone(),
+                PlannedState::Open => question.ask.clone(),
+            };
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .id(("copilot-plan-tick", index))
+                        .debug_selector(move || format!("copilot-plan-tick-{index}"))
+                        .size(px(24.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(color(HOVER)))
+                        .child(if answered {
+                            icon("check", 13., ACCENT).into_any_element()
+                        } else {
+                            div()
+                                .size(px(11.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(color(if partial { WARNING } else { DIM }))
+                                .when(partial, |mark| mark.bg(color(WARNING).opacity(0.35)))
+                                .into_any_element()
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+                            this.act(CopilotAction::TickPlanned {
+                                index,
+                                done: !answered,
+                            });
+                        })),
+                )
+                .child(
+                    v_flex()
+                        .id(("copilot-plan-ask", index))
+                        .debug_selector(move || format!("copilot-plan-ask-{index}"))
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(color(HOVER)))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(if answered { MUTED } else { TEXT }))
+                                .child(question.label.clone()),
+                        )
+                        .when(!detail.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(rems(1.3))
+                                    .text_color(color(if partial { WARNING } else { DIM }))
+                                    .child(detail),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
+                            this.act(CopilotAction::AskPlanned(index));
+                        })),
+                )
+        });
+        Some(
+            v_flex()
+                .debug_selector(|| "copilot-plan".to_owned())
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(icon("message-question", 12., DIM))
+                        .child(section_label("Your questions"))
+                        .child(
+                            div()
+                                .ml_auto()
+                                .text_size(px(11.))
+                                .text_color(color(DIM))
+                                .child(format!("{done} of {total} answered")),
+                        ),
+                )
+                .when_some(self.model.plan_next.clone(), |section, line| {
+                    section.child(
+                        v_flex()
+                            .debug_selector(|| "copilot-plan-next".to_owned())
+                            .w_full()
+                            .gap(px(2.))
+                            .p(px(10.))
+                            .rounded(px(10.))
+                            .bg(color(ACCENT_SOFT))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(ACCENT))
+                                    .child("ASK NEXT"),
+                            )
+                            .child(div().text_size(px(14.)).line_height(rems(1.4)).child(line)),
+                    )
+                })
+                .children(rows.collect::<Vec<_>>()),
         )
     }
 
@@ -413,6 +539,9 @@ impl CopilotWindow {
         if let Some(answer) = latest {
             content = content.child(self.render_answer(&answer, true, window, cx));
         }
+        if let Some(plan) = self.render_plan(cx) {
+            content = content.child(plan);
+        }
         if let Some(checklist) = self.render_checklist() {
             content = content.child(checklist);
         }
@@ -617,7 +746,11 @@ impl CopilotWindow {
                     })),
             );
         }
-        if !self.model.settings.onboarded && self.model.answers.is_empty() && !has_insights {
+        if !self.model.settings.onboarded
+            && self.model.answers.is_empty()
+            && self.model.plan.is_none()
+            && !has_insights
+        {
             content = content.child(self.render_welcome(cx));
         } else if self.model.answers.is_empty() && !has_insights {
             content = content.child(self.render_empty_state(cx));

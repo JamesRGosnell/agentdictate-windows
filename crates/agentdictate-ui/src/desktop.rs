@@ -20,6 +20,7 @@ mod copilot_settings;
 mod copilot_view;
 mod history_action_lane;
 mod history_page;
+mod meeting_prep;
 mod meetings_page;
 mod overlay_view;
 mod overview;

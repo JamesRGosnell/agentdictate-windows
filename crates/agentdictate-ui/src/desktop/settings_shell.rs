@@ -103,6 +103,9 @@ pub(super) struct RouteUiState {
     pub(super) meetings_search_input: Option<Entity<InputState>>,
     /// What the Meetings page is filtered by.
     pub(super) meetings_query: String,
+    /// What the user pastes to prepare a meeting, and whether it is open.
+    pub(super) plan_input: Option<Entity<InputState>>,
+    pub(super) plan_editing: bool,
     pub(super) replacement_editor: Option<ReplacementEditorState>,
     pub(super) pending_destructive_action: Option<WorkspaceAction>,
     pub(super) overview_recent_expanded: bool,
@@ -115,6 +118,8 @@ impl Default for RouteUiState {
             history_search_input: None,
             meetings_search_input: None,
             meetings_query: String::new(),
+            plan_input: None,
+            plan_editing: false,
             replacement_editor: None,
             pending_destructive_action: None,
             overview_recent_expanded: false,
@@ -227,6 +232,12 @@ impl SettingsShell {
             InputState::new(window, cx)
                 .placeholder("Search meetings, or type a question and press Enter to ask")
         });
+        let plan_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .multi_line(true)
+                .rows(10)
+                .placeholder("e.g. Call with Acme about their backup service.\n1. What would we pay in year one and year two, all in?\n2. What happens to our data if we leave?")
+        });
         let applied_model_catalog = model.workspace.model_catalog.clone();
         let form = SettingsFormState::new(&settings, &applied_model_catalog, window, cx);
         let mut subscriptions = form.subscriptions(window, cx);
@@ -265,6 +276,7 @@ impl SettingsShell {
         let mut routes = RouteUiState {
             history_search_input: Some(history_search_input),
             meetings_search_input: Some(meetings_search_input),
+            plan_input: Some(plan_input),
             ..RouteUiState::default()
         };
         if has_api_key && model.active_route == Route::Settings {

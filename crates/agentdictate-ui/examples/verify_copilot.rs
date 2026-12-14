@@ -196,7 +196,11 @@ fn main() {
             quiet: false,
         });
     }
-    if state == "overview" || state == "meetings" {
+    if matches!(state.as_str(), "plan" | "planprompt") {
+        model.apply(CopilotEvent::Plan(Some(Box::new(vendor_plan()))));
+        model.clear_answers();
+    }
+    if matches!(state.as_str(), "overview" | "meetings" | "prepared") {
         // The Settings window's Overview card that starts the copilot, or its
         // Meetings page with one meeting open.
         use agentdictate_core::{WorkflowPhase, WorkflowSnapshot};
@@ -205,13 +209,14 @@ fn main() {
             MeetingsViewModel, Route, SettingsShell, ShellViewModel, WorkspaceViewModel,
         };
         let meetings = state == "meetings";
+        let prepared = state == "prepared";
         Application::new()
             .with_assets(AgentDictateAssets)
             .run(move |cx| {
                 gpui_component::init(cx);
                 gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
                 let mut model = ShellViewModel::from_snapshot(
-                    if meetings {
+                    if meetings || prepared {
                         Route::Meetings
                     } else {
                         Route::Overview
@@ -268,6 +273,7 @@ fn main() {
                             }),
                             notes,
                             answer: None,
+                            plan: prepared.then(vendor_plan),
                         },
                         ..WorkspaceViewModel::default()
                     });
@@ -379,6 +385,17 @@ fn main() {
                                     view.apply(event, window, cx);
                                 }
                             }
+                            "planprompt" => view.apply(
+                                CopilotEvent::PlanPrompt {
+                                    id: 9,
+                                    label: "Vanta vs. no platform".into(),
+                                    follow_up: true,
+                                    line: "What does the promo actually take off that ten thousand, and does the price go up at renewal in year two?".into(),
+                                    requested: false,
+                                },
+                                window,
+                                cx,
+                            ),
                             "settings" => view.show_settings(window, cx),
                             "transcript" => view.show_transcript(cx),
                             "naming" => {
@@ -408,6 +425,57 @@ fn main() {
             })
             .detach();
         });
+}
+
+/// A vendor call partway through the questions prepared for it.
+#[cfg(all(windows, feature = "desktop"))]
+fn vendor_plan() -> agentdictate_core::MeetingPlan {
+    use agentdictate_core::{CopilotMode, MeetingPlan, PlannedQuestion, PlannedState};
+    let question = |label: &str, ask: &str, state, learned: &str, missing: &str| PlannedQuestion {
+        label: label.into(),
+        ask: ask.into(),
+        needs: vec!["Year 1 and year 2 totals".into(), "Founder hours".into()],
+        state,
+        learned: learned.into(),
+        missing: missing.into(),
+        ..PlannedQuestion::default()
+    };
+    MeetingPlan {
+        id: "fixture".into(),
+        title: "Vanta SOC 2 call".into(),
+        kind: CopilotMode::Vendor,
+        questions: vec![
+            question(
+                "What the auditor needs",
+                "For two founders, what exactly must the CPA see for a Type I and a Type II?",
+                PlannedState::Answered,
+                "Policies, access reviews, training, vendor reviews, and a risk assessment; Type II samples them over 3 to 12 months.",
+                "",
+            ),
+            question(
+                "Vanta vs. no platform",
+                "With and without Vanta, what are the cash, time, and founder hours?",
+                PlannedState::Partial,
+                "Platform about $10,000 a year; audit $5,000 to $8,000 on top.",
+                "year 2 price, pen test cost, founder hours",
+            ),
+            question(
+                "Does it change trust",
+                "When a Canadian bank reviews us, does using Vanta change whether our report is trusted?",
+                PlannedState::Open,
+                "",
+                "",
+            ),
+            question(
+                "When Vanta is wrong",
+                "When is Vanta the wrong call for a two-person startup, and what do we keep if we leave?",
+                PlannedState::Open,
+                "",
+                "",
+            ),
+        ],
+        ..MeetingPlan::default()
+    }
 }
 
 #[cfg(not(all(windows, feature = "desktop")))]

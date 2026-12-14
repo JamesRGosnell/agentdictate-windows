@@ -27,6 +27,9 @@ mod live;
 mod meeting;
 mod names;
 mod people;
+mod plan;
+#[cfg(windows)]
+mod plan_check;
 mod providers;
 #[cfg(windows)]
 mod question_eval;
@@ -356,6 +359,33 @@ pub(crate) fn ask_meetings(paths: &crate::AppPaths, question: &str) -> Result<St
     )
 }
 
+pub(crate) use plan::{
+    clear as clear_meeting_plan, load as load_meeting_plan, save as save_meeting_plan,
+};
+
+/// Where the prepared meeting is kept.
+pub(crate) fn meeting_plan_path(paths: &crate::AppPaths) -> std::path::PathBuf {
+    plan::plan_path(&paths.config_file)
+}
+
+/// Turns what the user pasted into a plan, for the Meetings page.
+#[cfg(windows)]
+pub(crate) fn prepare_meeting(
+    paths: &crate::AppPaths,
+    text: &str,
+) -> Result<agentdictate_core::MeetingPlan, String> {
+    let (settings, provider) = ask::fast_engine(&paths.config_file)?;
+    plan::prepare(provider.as_ref(), &settings, text)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn prepare_meeting(
+    _paths: &crate::AppPaths,
+    _text: &str,
+) -> Result<agentdictate_core::MeetingPlan, String> {
+    Err("Preparing a meeting is available on Windows.".into())
+}
+
 /// Writes the follow-up email of a saved meeting, for the Meetings page.
 #[cfg(windows)]
 pub(crate) fn write_follow_up(
@@ -437,6 +467,17 @@ pub fn run_copilot_voices(paths: &[std::path::PathBuf]) -> anyhow::Result<usize>
 #[cfg(windows)]
 pub fn run_copilot_names() -> anyhow::Result<usize> {
     check::names()
+}
+
+/// Prepares a meeting from a text file with the live model and follows a
+/// scripted call with it. Returns the number of unreadable replies.
+#[cfg(windows)]
+pub fn run_copilot_plan(
+    prep: &std::path::Path,
+    call: Option<&std::path::Path>,
+    subscription: Option<&str>,
+) -> anyhow::Result<usize> {
+    plan_check::run(prep, call, subscription)
 }
 
 /// Rewrites a scripted line in every style with the live instant model.

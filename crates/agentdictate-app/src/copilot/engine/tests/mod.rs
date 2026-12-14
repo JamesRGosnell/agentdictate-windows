@@ -1,6 +1,7 @@
 mod answers;
 mod audio_and_turns;
 mod insights_and_wrap_up;
+mod plan;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver};
@@ -8,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agentdictate_core::{
-    CopilotEvent, CopilotSettings, call_view_system_prompt, self_check_system_prompt,
-    turn_judge_system_prompt,
+    CopilotEvent, CopilotSettings, call_view_system_prompt, plan_track_system_prompt,
+    self_check_system_prompt, turn_judge_system_prompt,
 };
 
 use crate::copilot::providers::{AnswerProvider, AnswerRequest};
@@ -73,6 +74,17 @@ impl AnswerProvider for ScriptedProvider {
         if request.system.contains("monitor a live meeting") {
             sink(StreamEvent::Text(
                 r#"{"topic":"Pricing","summary":["Discussing plans"],"question":null,"suggestions":["Suggest a reply"],"promises":["Send the pricing sheet by Friday"],"covered":[2]}"#.into(),
+            ));
+        } else if request.system == plan_track_system_prompt() {
+            sink(StreamEvent::Text(
+                if request.user.contains("fourteen thousand") {
+                    r#"{"fits":true,"updates":[{"n":1,"state":"answered","learned":"$12,000, then $14,000"}],"next":{"n":2,"kind":"question","line":"What do we keep if we leave?"}}"#
+                } else if request.user.contains("twelve thousand") {
+                    r#"{"fits":true,"updates":[{"n":1,"state":"partial","learned":"Year one is $12,000","missing":"Year two price","ask":"And what does year two look like?"}],"next":{"n":1,"kind":"follow_up","line":"And what does year two look like?"}}"#
+                } else {
+                    r#"{"fits":false,"updates":[],"next":{"n":1,"kind":"question","line":"What does it cost?"}}"#
+                }
+                .into(),
             ));
         } else if request.system == self_check_system_prompt() {
             sink(StreamEvent::Text(
@@ -171,6 +183,7 @@ fn drain(engine: &mut Engine, incoming: &Receiver<EngineMsg>) {
                 if engine.active_answer.is_none()
                     && engine.background.is_empty()
                     && !engine.insights_in_flight
+                    && !engine.tracker.is_reading()
                     && engine.pending_turn.is_none() =>
             {
                 return;

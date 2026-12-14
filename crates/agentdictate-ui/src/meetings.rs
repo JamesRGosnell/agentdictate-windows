@@ -217,6 +217,8 @@ pub struct MeetingsViewModel {
     pub selected: Option<MeetingDetailViewModel>,
     /// The latest answer to a question asked across the meetings.
     pub answer: Option<MeetingsAnswer>,
+    /// The meeting the user prepared, with how far its questions got.
+    pub plan: Option<agentdictate_core::MeetingPlan>,
 }
 
 impl MeetingsViewModel {

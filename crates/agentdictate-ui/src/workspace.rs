@@ -76,6 +76,12 @@ pub enum WorkspaceAction {
     AskMeetings {
         question: String,
     },
+    /// Turns what the user pasted into the plan for their next meeting.
+    PrepareMeeting {
+        text: String,
+    },
+    /// Forgets the prepared meeting.
+    ClearMeetingPlan,
     /// Ticks or unticks something the user promised in a meeting.
     SetMeetingPromise {
         id: String,
@@ -110,6 +116,8 @@ impl WorkspaceAction {
             Self::SendMeetingToLeadlord { id } => format!("meetings-send-leadlord-{id}"),
             Self::DeleteMeeting { id } => format!("meetings-delete-{id}"),
             Self::AskMeetings { .. } => "meetings-ask".to_owned(),
+            Self::PrepareMeeting { .. } => "meeting-plan-save".to_owned(),
+            Self::ClearMeetingPlan => "meeting-plan-clear".to_owned(),
             Self::SetMeetingPromise { id, index, .. } => format!("meetings-promise-{id}-{index}"),
         }
     }

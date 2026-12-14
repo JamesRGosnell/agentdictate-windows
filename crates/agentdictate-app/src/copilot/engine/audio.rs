@@ -240,6 +240,10 @@ impl Engine {
                 if active {
                     self.last_heard = Instant::now();
                 }
+                self.last_speech = Instant::now();
+                if speaker == Speaker::Me {
+                    self.me_speaking = active;
+                }
                 if speaker == Speaker::Them {
                     if active {
                         self.them_last_heard = Some(Instant::now());
