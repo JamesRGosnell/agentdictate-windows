@@ -61,8 +61,11 @@ impl CopilotWindow {
         } else {
             combined_answer(&instant, &body)
         };
-        let rewrite_row = (latest && (answer.line_ready() || answer.rewriting.is_some()))
-            .then(|| self.render_rewrites(answer, cx));
+        // Only a line to say is restyled; what was asked to be read is not.
+        let rewrite_row =
+            (latest && answer.spoken && (answer.line_ready() || answer.rewriting.is_some()))
+                .then(|| self.render_rewrites(answer, cx));
+        let spoken = answer.spoken;
         let rewriting_now = rewritten && hero.trim().is_empty();
         let style = TextViewStyle {
             is_dark: true,
@@ -274,7 +277,11 @@ impl CopilotWindow {
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color(DANGER))
-                            .child("CORRECTION \u{00b7} SAY THIS INSTEAD"),
+                            .child(if spoken {
+                                "CORRECTION \u{00b7} SAY THIS INSTEAD"
+                            } else {
+                                "CORRECTION"
+                            }),
                     )
                     .child(
                         div()

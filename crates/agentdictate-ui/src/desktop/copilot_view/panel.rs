@@ -1,4 +1,4 @@
-//! Live assistance panel chrome, alerts, checklist, insights, quick actions, and ask bar.
+//! Live assistance panel chrome, alerts, insights, quick actions, and ask bar.
 
 use std::rc::Rc;
 
@@ -17,12 +17,12 @@ use gpui_component::{
     v_flex,
 };
 
-use crate::copilot::{AnswerCardModel, COPILOT_PANEL_GAP};
+use crate::copilot::{AnswerCardModel, COPILOT_PANEL_GAP, COPILOT_PANEL_WIDTH};
 
 use super::style::{
-    ACCENT, ACCENT_SOFT, BORDER, DANGER, DIM, FitProbe, GLASS, GLASS_RAISED, HAIRLINE, HOVER,
-    MUTED, PANEL_RADIUS, SHADOW_MARGIN, TEXT, WARNING, chip, color, fit_probe, icon, icon_button,
-    keycaps, section_label, shape_probe, shortcut_text,
+    ACCENT, ACCENT_SOFT, BORDER, DANGER, DIM, FitProbe, GLASS_RAISED, HAIRLINE, HOVER, MUTED,
+    PANEL_GLASS, PANEL_RADIUS, SHADOW_MARGIN, TEXT, WARNING, chip, color, fit_probe, icon,
+    icon_button, keycaps, section_label, shape_probe, shortcut_text,
 };
 use super::{CopilotWindow, Tab};
 
@@ -126,60 +126,6 @@ impl CopilotWindow {
     }
 
     /// The meeting's checklist, ticking itself as things are covered.
-    fn render_checklist(&self) -> Option<impl IntoElement + use<>> {
-        let items = self.model.checklist.clone();
-        if items.is_empty() {
-            return None;
-        }
-        let (done, total) = self.model.checklist_progress();
-        Some(
-            v_flex()
-                .debug_selector(|| "copilot-checklist".to_owned())
-                .w_full()
-                .gap(px(6.))
-                .child(
-                    h_flex()
-                        .gap(px(6.))
-                        .child(icon("check", 12., DIM))
-                        .child(section_label("Checklist"))
-                        .child(
-                            div()
-                                .ml_auto()
-                                .text_size(px(11.))
-                                .text_color(color(DIM))
-                                .child(format!("{done} of {total}")),
-                        ),
-                )
-                .child(h_flex().flex_wrap().gap_x(px(14.)).gap_y(px(4.)).children(
-                    items.into_iter().map(|item| {
-                        h_flex()
-                            .gap(px(5.))
-                            .child(if item.done {
-                                icon("check", 12., ACCENT).into_any_element()
-                            } else {
-                                div()
-                                    .size(px(10.))
-                                    .mx(px(1.))
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(color(DIM))
-                                    .into_any_element()
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(color(if item.done { DIM } else { TEXT }))
-                                    .when(item.done, |label| label.line_through())
-                                    .child(item.label),
-                            )
-                    }),
-                )),
-        )
-    }
-
-    /// The questions the user prepared: what each has been answered with,
-    /// or what is still missing. A question can be put on the bar with a
-    /// click, and its mark ticks it by hand.
     fn render_plan(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let plan = self.model.plan.as_ref()?;
         let (done, total) = plan.progress();
@@ -307,17 +253,7 @@ impl CopilotWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         // After the meeting, the transcript stays one tab away from the wrap-up.
-        let alert_alone = self.alert_alone && !self.settings_open && self.tab == Tab::Live;
-        let body: AnyElement = if alert_alone {
-            let fit = fit_probe(&self.live_fit, cx.entity().downgrade(), FitProbe::Content);
-            div()
-                .relative()
-                .w_full()
-                .p(px(8.))
-                .children(self.render_alert(cx))
-                .child(fit)
-                .into_any_element()
-        } else if self.settings_open {
+        let body: AnyElement = if self.settings_open {
             self.render_settings(cx).into_any_element()
         } else if self.tab == Tab::Transcript {
             self.render_transcript(cx).into_any_element()
@@ -326,25 +262,26 @@ impl CopilotWindow {
         } else {
             self.render_live(window, cx).into_any_element()
         };
-        let show_footer = !alert_alone
-            && !self.settings_open
-            && !self.model.ending
-            && self.model.notes_path.is_none();
+        let show_footer =
+            !self.settings_open && !self.model.ending && self.model.notes_path.is_none();
         let panel_height = self.panel_height();
         let fits = self.live_body_shown();
         let fit = Rc::clone(&self.live_fit);
         let view = cx.entity().downgrade();
-        div()
+        // The panel sits under the bar, narrower than the window, and lets
+        // the meeting show through it.
+        h_flex()
             .w_full()
+            .justify_center()
             .px(px(SHADOW_MARGIN))
             .pt(px(COPILOT_PANEL_GAP))
             .child(
                 v_flex()
                     .relative()
-                    .w_full()
+                    .w(px(COPILOT_PANEL_WIDTH))
                     .h(px(panel_height))
                     .rounded(px(PANEL_RADIUS))
-                    .bg(color(GLASS))
+                    .bg(color(PANEL_GLASS))
                     .border_1()
                     .border_color(color(BORDER))
                     .overflow_hidden()
@@ -355,7 +292,7 @@ impl CopilotWindow {
                         spread_radius: px(0.),
                     }])
                     .child(shape_probe(&self.shape, &self.host, true))
-                    .when(!alert_alone, |panel| panel.child(self.render_header(cx)))
+                    .child(self.render_header(cx))
                     .child(
                         div()
                             .relative()
@@ -377,19 +314,6 @@ impl CopilotWindow {
 
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tab = self.tab;
-        let settings = &self.model.settings;
-        let mut capabilities = Vec::new();
-        if settings.web_search {
-            capabilities.push(("globe", "Web"));
-        }
-        if settings.screen_context {
-            capabilities.push(("monitor", "Screen"));
-        }
-        let model_label = format!(
-            "{} \u{00b7} {}",
-            settings.provider.label(),
-            self.model.model_label()
-        );
         let tab_button = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .debug_selector(move || id.to_owned())
@@ -471,7 +395,7 @@ impl CopilotWindow {
                     .when_some(self.model.problem.clone(), |row, problem| {
                         row.child(
                             h_flex()
-                                .max_w(px(320.))
+                                .max_w(px(200.))
                                 .gap(px(5.))
                                 .px(px(8.))
                                 .py(px(2.))
@@ -485,7 +409,7 @@ impl CopilotWindow {
                     .when_some(self.model.notice.clone(), |row, notice| {
                         row.child(
                             div()
-                                .max_w(px(260.))
+                                .max_w(px(200.))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .px(px(8.))
@@ -495,21 +419,7 @@ impl CopilotWindow {
                                 .text_color(color(MUTED))
                                 .child(notice),
                         )
-                    })
-                    .children(capabilities.into_iter().map(|(name, label)| {
-                        h_flex()
-                            .gap(px(4.))
-                            .child(icon(name, 11., DIM))
-                            .child(label)
-                    }))
-                    .child(
-                        div()
-                            .max_w(px(220.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_color(color(MUTED))
-                            .child(model_label),
-                    ),
+                    }),
             )
     }
 
@@ -541,9 +451,6 @@ impl CopilotWindow {
         }
         if let Some(plan) = self.render_plan(cx) {
             content = content.child(plan);
-        }
-        if let Some(checklist) = self.render_checklist() {
-            content = content.child(checklist);
         }
         if let Some(brief) = self
             .model
@@ -646,7 +553,6 @@ impl CopilotWindow {
             );
         }
         if has_insights {
-            let suggestions = insights.suggestions.clone();
             let situation = situation_label(insights.situation, self.model.settings.auto_answer);
             content = content.child(
                 v_flex()
@@ -689,59 +595,6 @@ impl CopilotWindow {
                                     .text_size(px(13.))
                                     .text_color(color(MUTED))
                                     .child(item.clone()),
-                            )
-                    }))
-                    .when(!suggestions.is_empty(), |section| {
-                        section.child(
-                            h_flex().flex_wrap().gap(px(6.)).children(
-                                suggestions
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(index, suggestion)| {
-                                        let prompt = suggestion.clone();
-                                        chip(("copilot-suggestion", index), false)
-                                            .child(icon("sparkles", 11., ACCENT))
-                                            .child(suggestion)
-                                            .on_click(cx.listener(
-                                                move |this, _: &ClickEvent, _, _| {
-                                                    this.act(CopilotAction::Ask(prompt.clone()));
-                                                },
-                                            ))
-                                    }),
-                            ),
-                        )
-                    }),
-            );
-        }
-        if !self.model.promises.is_empty() {
-            content = content.child(
-                v_flex()
-                    .debug_selector(|| "copilot-promises".to_owned())
-                    .w_full()
-                    .gap(px(6.))
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .child(icon("file-text", 12., DIM))
-                            .child(section_label("You promised")),
-                    )
-                    .children(self.model.promises.iter().map(|promise| {
-                        h_flex()
-                            .items_start()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .mt(px(7.))
-                                    .size(px(4.))
-                                    .rounded_full()
-                                    .bg(color(ACCENT)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(13.))
-                                    .text_color(color(MUTED))
-                                    .child(promise.clone()),
                             )
                     })),
             );
@@ -911,21 +764,21 @@ impl CopilotWindow {
     }
 
     fn render_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        // Catching up comes second: it is the one most needed in a hurry.
-        let actions: Vec<QuickAction> = [
-            QuickAction::WhatToSay,
-            QuickAction::CatchUp,
-            QuickAction::FollowUps,
-            QuickAction::Recap,
-            QuickAction::FactCheck,
-            QuickAction::ExplainScreen,
+        // One row of things to read, in a few words each so the answer above
+        // keeps the room. Catching up comes first: it is the one most needed
+        // in a hurry. The line to say is asked for on the bar, not here.
+        let actions: Vec<(QuickAction, &str)> = [
+            (QuickAction::CatchUp, "Catch me up"),
+            (QuickAction::Recap, "Recap"),
+            (QuickAction::FactCheck, "Fact-check"),
+            (QuickAction::FollowUps, "Follow-ups"),
+            (QuickAction::ExplainScreen, "My screen"),
         ]
         .into_iter()
-        .filter(|action| {
+        .filter(|(action, _)| {
             *action != QuickAction::ExplainScreen || self.model.settings.screen_context
         })
         .collect();
-        let catch_up_keys = self.model.shortcuts.catch_up.clone();
         let typing = self.typing;
         v_flex()
             .flex_none()
@@ -940,15 +793,12 @@ impl CopilotWindow {
                 h_flex()
                     .id("copilot-quick-row")
                     .w_full()
-                    .overflow_x_scroll()
+                    .flex_wrap()
                     .gap(px(6.))
-                    .children(actions.into_iter().map(|action| {
-                        let keys = (action == QuickAction::CatchUp && !catch_up_keys.is_empty())
-                            .then(|| catch_up_keys.clone());
+                    .children(actions.into_iter().map(|(action, label)| {
                         chip(("copilot-quick", action as usize), false)
                             .debug_selector(move || format!("copilot-quick-{}", action as usize))
-                            .child(action.label())
-                            .when_some(keys, |chip, keys| chip.child(keycaps(&keys)))
+                            .child(label)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
                                 this.act(CopilotAction::Quick(action));
                             }))

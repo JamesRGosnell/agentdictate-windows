@@ -3,17 +3,24 @@
 use std::collections::HashMap;
 
 use agentdictate_core::{
-    AnswerSource, AnswerStatus, ChecklistItem, CopilotAlert, CopilotEvent, CopilotInsights,
-    CopilotSettings, CopilotShortcuts, FollowUp, Grounding, KnowledgeSummary, ListenState,
-    MeetingPlan, ModelChoice, RewriteStyle, Speaker, SpeakerLabels, TranscriptLine, VoiceNames,
-    researched_follow_up, split_grounding,
+    AnswerSource, AnswerStatus, ChecklistItem, CopilotAlert, CopilotEvent, CopilotHint,
+    CopilotInsights, CopilotSettings, CopilotShortcuts, FollowUp, Grounding, KnowledgeSummary,
+    ListenState, MeetingPlan, ModelChoice, RewriteStyle, Speaker, SpeakerLabels, TranscriptLine,
+    VoiceNames, researched_follow_up, split_grounding,
 };
 
 /// Logical window metrics. The window resizes between the bar alone and the
 /// bar with its panel so the transparent area never blocks the meeting app.
 pub const COPILOT_WIDTH: f32 = 720.0;
 pub const COPILOT_BAR_HEIGHT: f32 = 54.0;
+/// The panel at its tallest: the settings sheet, the transcript, and the
+/// wrap-up, which the user opens to read through.
 pub const COPILOT_PANEL_HEIGHT: f32 = 480.0;
+/// The panel while it shows live answers, which are glanced at mid-call.
+pub const COPILOT_LIVE_HEIGHT: f32 = 380.0;
+/// The panel is narrower than the window, which is as wide as the longest
+/// line to say: what is read needs less of the screen than what is said.
+pub const COPILOT_PANEL_WIDTH: f32 = 480.0;
 pub const COPILOT_PANEL_GAP: f32 = 6.0;
 pub const COPILOT_TOP_MARGIN: f32 = 10.0;
 
@@ -78,6 +85,8 @@ pub struct AnswerCardModel {
     pub rewriting: Option<RewriteStyle>,
     /// It is a question the user prepared, put on the bar to say now.
     pub planned: bool,
+    /// It is a line to say, as against something the user asked to read.
+    pub spoken: bool,
 }
 
 impl AnswerCardModel {
@@ -113,11 +122,14 @@ impl AnswerCardModel {
 
     /// The line to follow on the bar: the draft written to be said, or the
     /// correction that replaced it, once whole rather than word by word under
-    /// the user's eyes.
+    /// the user's eyes. With no draft, a line to say is the answer's opening
+    /// paragraph, before any supporting bullets.
     #[must_use]
     pub fn script(&self) -> String {
         if self.is_corrected() {
             self.original_line()
+        } else if self.spoken && !self.instant_active && self.instant.trim().is_empty() {
+            lead_paragraph(&self.body)
         } else {
             self.instant.trim().to_owned()
         }
@@ -150,6 +162,21 @@ impl AnswerCardModel {
             AnswerStatus::Failed(message) => Some(message.clone()),
         }
     }
+}
+
+/// An answer's opening paragraph: what comes before the first blank line,
+/// bullet, heading, or table.
+fn lead_paragraph(text: &str) -> String {
+    text.trim_start()
+        .lines()
+        .map(str::trim)
+        .take_while(|line| {
+            !line.is_empty()
+                && !line.starts_with(['-', '#', '|', '\u{2022}'])
+                && !line.starts_with("* ")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What the window should do after applying an engine event.
@@ -209,6 +236,8 @@ pub struct CopilotViewModel {
     pub plan_next: Option<String>,
     /// Something that needs the user's eye, until dismissed.
     pub alert: Option<CopilotAlert>,
+    /// The one short line the bar shows by itself, until it has been read.
+    pub hint: Option<CopilotHint>,
     /// What earlier meetings say about the people on the call.
     pub brief: Option<String>,
     /// The meeting was ended by hand: its notes are announced on the bar
@@ -258,6 +287,7 @@ impl CopilotViewModel {
             plan: None,
             plan_next: None,
             alert: None,
+            hint: None,
             brief: None,
             notes_quiet: false,
         }
@@ -457,7 +487,7 @@ impl CopilotViewModel {
                 used_screen,
                 model,
                 automatic,
-                spoken: _,
+                spoken,
             } => {
                 self.answers.push(AnswerCardModel {
                     id,
@@ -476,6 +506,7 @@ impl CopilotViewModel {
                     shown: 0,
                     rewriting: None,
                     planned: false,
+                    spoken,
                 });
                 if self.answers.len() > 30 {
                     self.answers.remove(0);
@@ -509,6 +540,7 @@ impl CopilotViewModel {
                     shown: 0,
                     rewriting: None,
                     planned: true,
+                    spoken: true,
                 });
             }
             CopilotEvent::AnswerStatus { id, status } => {
@@ -629,6 +661,7 @@ impl CopilotViewModel {
                 self.plan_next = None;
             }
             CopilotEvent::Alert(alert) => self.alert = Some(alert),
+            CopilotEvent::Hint(hint) => self.hint = Some(hint),
             CopilotEvent::Brief(brief) => self.brief = Some(brief),
             CopilotEvent::Exit => return CopilotEffect::Exit,
         }

@@ -742,7 +742,7 @@ impl Engine {
                 if late_ms > LATE_LINE.as_millis() as u64 {
                     tracing::info!(late_ms, "a line arrived too late to answer");
                 } else {
-                    self.consider_ghost_turn(&text);
+                    self.consider_hint(&text);
                     self.consider_turn(text, end_ms, voice);
                 }
             }
@@ -823,10 +823,10 @@ impl Engine {
         match line.speaker {
             Speaker::Them => self.translate(&line),
             Speaker::Me => {
-                // Once the user speaks a substantive reply on their own, any
-                // pre-drafted ghost line for the prior turn is stale.
+                // Once the user speaks a substantive reply on their own, the
+                // point to make and the line drafted behind it are stale.
                 if line.text.split_whitespace().count() >= 4 {
-                    self.drop_ghost();
+                    self.user_answered();
                 }
                 self.check_my_statement(&line.text);
             }

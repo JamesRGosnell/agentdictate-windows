@@ -95,6 +95,19 @@ pub(crate) struct Engine {
     pub(super) last_cache_touch: Option<Instant>,
     /// Pre-drafted spoken answer held hidden until `Ctrl+Enter`.
     pub(super) ghost: Option<GhostDraft>,
+    /// The newest request for a hint, by number.
+    pub(super) hint_seq: u64,
+    pub(super) hint_cancel: Option<Arc<AtomicBool>>,
+    pub(super) hints_in_flight: usize,
+    /// What the newest hint was asked about, and when.
+    pub(super) hint_asked: Option<(String, Instant)>,
+    /// The user has spoken since the newest hint was asked for.
+    pub(super) hint_answered: bool,
+    /// What this meeting's hints covered, so none is shown twice.
+    pub(super) hints_shown: Vec<String>,
+    pub(super) last_hint_at: Option<Instant>,
+    /// The point on the bar, which a line asked for now should make.
+    pub(super) hint_point: Option<(String, Instant)>,
     pub(super) notes_path: Option<PathBuf>,
     /// The follow-up email written with the notes.
     pub(super) follow_up_email: Option<EmailDraft>,
@@ -210,6 +223,14 @@ impl Engine {
             primed_system_hash: None,
             last_cache_touch: None,
             ghost: None,
+            hint_seq: 0,
+            hint_cancel: None,
+            hints_in_flight: 0,
+            hint_asked: None,
+            hint_answered: false,
+            hints_shown: Vec::new(),
+            last_hint_at: None,
+            hint_point: None,
             notes_path: None,
             follow_up_email: None,
             sending: None,
@@ -535,6 +556,12 @@ impl Engine {
             }
             EngineMsg::PlanRead { id, plan, reading } => self.handle_plan_read(id, &plan, reading),
             EngineMsg::Calendar(event) => self.handle_calendar(event),
+            EngineMsg::HintRead {
+                seq,
+                question,
+                hint,
+                only_listening,
+            } => self.handle_hint_read(seq, &question, hint, only_listening),
             EngineMsg::ModelsLoaded(provider, models) => {
                 if provider == CopilotProvider::ChatgptSubscription {
                     self.chatgpt_models = models.iter().map(|model| model.id.clone()).collect();

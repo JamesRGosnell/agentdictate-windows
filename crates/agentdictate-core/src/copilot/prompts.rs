@@ -583,7 +583,20 @@ pub const NOTHING_TO_ADD: &str = "Nothing to add.";
 /// screen: the researched answer continues the draft instead of repeating it,
 /// so the user reads one answer that grows, and corrects it only when wrong.
 #[must_use]
-pub fn researched_guidance(draft: &str) -> String {
+pub fn researched_guidance(draft: &str, spoken: bool) -> String {
+    if !spoken {
+        // What the user asked to read is not a line to say.
+        return format!(
+            "I'm already reading this quick answer to what I asked:\n<draft>\n{}\n</draft>\n\
+Continue from it without repeating or rewording it. Add only what I still need to know: verified specifics such as \
+exact figures, names, and dates, in at most three short bullets, citing sources briefly when you searched. This is \
+for me to read: do not write a line for me to say, and do not suggest a question to ask them unless that is what I \
+asked for. If the draft is \
+factually wrong or misleading, begin with \"Correction:\" and give the right answer. If the draft is already \
+complete and accurate, reply with exactly \"{NOTHING_TO_ADD}\"",
+            draft.trim()
+        );
+    }
     format!(
         "I'm already saying this quick draft to them:\n<draft>\n{}\n</draft>\n\
 Continue from it without repeating or awkwardly rewording it. Add only what makes it stronger and that I can say next: verified specifics \
@@ -665,10 +678,18 @@ pub fn detected_question_instruction(question: &str) -> String {
 #[must_use]
 pub fn typed_question_instruction(question: &str) -> String {
     format!(
-        "My question: {}\nAnswer it using the conversation and my screen when relevant.",
+        "My question, typed privately to you while the call goes on: {}\n\
+Answer it for me to read, using the conversation and my screen when relevant: the answer itself first, in one or two \
+short sentences, then at most three short bullets only if they add something I need. This is not something for me \
+to say to them: do not write a line to say, and do not suggest a question to ask them unless my question asks for one.",
         question.trim()
     )
 }
+
+/// Added to the instant draft's request for anything the user asked to
+/// read, such as a typed question or a recap: the quick answer is read, not
+/// spoken, and has no web access.
+pub const READ_INSTANT_GUIDANCE: &str = "Give me the short version of what I asked for, for me to read at a glance: one or two short plain sentences, at most 40 words, with the key term or number in bold. Ignore any request above for bullets; they follow separately. Do not write a line for me to say, and do not suggest a question to ask them unless that is what I asked for. Never invent facts about me, my company, customers, or results. You have no web access: answer from what you reliably know and from my knowledge excerpts, and for anything that changes or that you are unsure of, such as current prices or recent events, say in a few words that it is being checked. End with one last line on its own that is exactly [from: mine] when the facts come from my knowledge, my profile, or the conversation, [from: general] when they come from general knowledge, or [from: none] when you state no facts. Stop immediately after that closing bracket.";
 
 #[cfg(test)]
 mod tests {
@@ -778,9 +799,18 @@ mod tests {
     #[test]
     fn researched_answers_continue_correct_or_confirm_the_draft() {
         assert!(
-            researched_guidance(" Our plan is $49. ")
+            researched_guidance(" Our plan is $49. ", true)
                 .contains("<draft>\nOur plan is $49.\n</draft>")
         );
+        // What the user typed is answered for reading, never as a line.
+        let read = researched_guidance(" An SLA is an uptime promise. ", false);
+        assert!(read.contains("<draft>\nAn SLA is an uptime promise.\n</draft>"));
+        assert!(read.contains("do not write a line for me to say"));
+        assert!(!read.contains("saying this quick draft to them"));
+        let typed = typed_question_instruction(" what's an SLA ");
+        assert!(typed.contains("typed privately to you while the call goes on: what's an SLA\n"));
+        assert!(typed.contains("do not suggest a question to ask them"));
+        assert!(READ_INSTANT_GUIDANCE.contains("for me to read"));
         assert_eq!(researched_follow_up(""), FollowUp::Pending);
         // Streaming text that may still become a marker is held back.
         assert_eq!(researched_follow_up("Noth"), FollowUp::Pending);

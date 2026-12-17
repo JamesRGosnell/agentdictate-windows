@@ -867,6 +867,10 @@ pub struct CopilotSettings {
     pub web_search: bool,
     pub screen_context: bool,
     pub auto_answer: bool,
+    /// One short line appears on the bar by itself when a glance would
+    /// help: what a term means, a fact from the user's material, or the
+    /// point to make.
+    pub hints: bool,
     pub live_insights: bool,
     /// The dictation shortcut opens the copilot when a meeting is detected.
     pub launch_from_dictation_hotkey: bool,
@@ -931,6 +935,7 @@ impl Default for CopilotSettings {
             web_search: true,
             screen_context: true,
             auto_answer: true,
+            hints: true,
             live_insights: true,
             launch_from_dictation_hotkey: true,
             capture_microphone: true,

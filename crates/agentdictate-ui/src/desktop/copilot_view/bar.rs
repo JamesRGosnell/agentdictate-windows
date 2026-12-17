@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use agentdictate_core::{AnswerStatus, CopilotAction, ListenState};
+use agentdictate_core::{
+    AnswerStatus, CopilotAction, CopilotHint, Grounding, HintKind, ListenState,
+};
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, FontWeight, HighlightStyle,
     IntoElement, StyledText, Window, WindowControlArea, div, ease_out_quint, prelude::*, px,
@@ -260,7 +262,6 @@ impl CopilotWindow {
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.settings_open = !this.settings_open;
                     this.panel_open = true;
-                    this.alert_alone = false;
                     if this.settings_open {
                         this.load_text_settings(window, cx);
                     } else {
@@ -308,8 +309,16 @@ impl CopilotWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let prompting = self.prompting.is_some();
+        let hint = self
+            .model
+            .hint
+            .clone()
+            .filter(|_| !prompting && self.hint_shown.is_some());
+        let hinting = hint.is_some();
         let content = if prompting {
             self.render_prompter(cx).into_any_element()
+        } else if let Some(hint) = hint {
+            self.render_hint(hint, cx).into_any_element()
         } else {
             self.render_controls(cx).into_any_element()
         };
@@ -335,6 +344,10 @@ impl CopilotWindow {
             .relative()
             .h(px(height))
             .when_some(size, |bar, (width, _)| bar.w(px(width)).overflow_hidden())
+            // A hint is as wide as its words, and never wider than the window.
+            .when(hinting && size.is_none(), |bar| {
+                bar.max_w(px(full_width)).overflow_hidden()
+            })
             .items_center()
             .justify_center()
             .rounded(px(PROMPTER_RADIUS.min(height / 2.0)))
@@ -360,9 +373,126 @@ impl CopilotWindow {
             .child(bar)
     }
 
-    /// The bar after a meeting ended by hand: the notes are ready, one
-    /// click from the wrap-up or the follow-up email, and it leaves on its
-    /// own.
+    /// One short line the bar shows by itself: what a term means, a fact,
+    /// the point to make, or an alert. It is read at a glance and leaves on
+    /// its own; the shortcut asks for the line to say behind it.
+    fn render_hint(
+        &mut self,
+        hint: CopilotHint,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (glyph, tint) = match hint.kind {
+            HintKind::Term => ("book", ACCENT),
+            HintKind::Fact => ("file-text", ACCENT),
+            HintKind::Point => ("sparkles", ACCENT),
+            HintKind::Alert => ("alert", WARNING),
+        };
+        // What a term means needs no line to say behind it.
+        let keys = (hint.kind != HintKind::Term)
+            .then(|| self.model.shortcuts.assist.clone())
+            .filter(|keys| !keys.is_empty());
+        let source = hint.grounding.map(|grounding| match grounding {
+            Grounding::Mine => ("check", ACCENT),
+            Grounding::General => ("globe", DIM),
+        });
+        h_flex()
+            .debug_selector(|| "copilot-hint".to_owned())
+            .h_full()
+            .min_w_0()
+            .pl(px(12.))
+            .pr(px(4.))
+            .gap(px(8.))
+            .items_center()
+            .child(icon(glyph, 13., tint))
+            .when(!hint.label.is_empty(), |row| {
+                row.child(
+                    div()
+                        .debug_selector(|| "copilot-hint-label".to_owned())
+                        .flex_none()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(tint))
+                        .child(hint.label.clone()),
+                )
+            })
+            .child(
+                div()
+                    .debug_selector(|| "copilot-hint-text".to_owned())
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(hint.text.clone()),
+            )
+            .when_some(source, |row, (glyph, tint)| {
+                row.child(
+                    div()
+                        .debug_selector(|| "copilot-hint-source".to_owned())
+                        .flex_none()
+                        .child(icon(glyph, 11., tint)),
+                )
+            })
+            .when_some(keys, |row, keys| {
+                row.child(
+                    bar_button("copilot-hint-say")
+                        .h(px(26.))
+                        .child(keycaps(&keys))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.act(CopilotAction::Assist);
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                icon_button("copilot-hint-dismiss", "x", MUTED)
+                    .size(px(26.))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.clear_hint();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// The bar while a finished meeting's notes are written.
+    pub(super) fn render_writing_pill(&mut self) -> impl IntoElement + use<> {
+        let pill = h_flex()
+            .debug_selector(|| "copilot-writing-notes".to_owned())
+            .id("copilot-writing-notes")
+            .relative()
+            .h(px(PILL_HEIGHT))
+            .px(px(14.))
+            .gap(px(8.))
+            .items_center()
+            .rounded(px(PILL_HEIGHT / 2.0))
+            .window_control_area(WindowControlArea::Drag)
+            .bg(color(GLASS))
+            .border_1()
+            .border_color(color(BORDER))
+            .child(
+                div()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(color(ACCENT).opacity(0.3 + 0.7 * pulse(900.))),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Writing your notes\u{2026}"),
+            )
+            .child(shape_probe(&self.shape, &self.host, false));
+        h_flex()
+            .w_full()
+            .h(px(COPILOT_BAR_HEIGHT))
+            .pt(px(COPILOT_TOP_MARGIN))
+            .justify_center()
+            .child(pill)
+    }
+
+    /// The bar once a finished meeting's notes are saved: one click from
+    /// the wrap-up or the follow-up email, and it leaves on its own.
     pub(super) fn render_notes_ready(
         &mut self,
         cx: &mut Context<Self>,

@@ -32,8 +32,9 @@ also transcribes), **Meeting type**, **Opens**, **Save meeting notes**, **Your
 name**, and **About you**. Everything else waits behind **Advanced**, which
 starts closed, in four parts:
 
-- **Answers:** Instant answers, Search the web, the full and instant answer
-  models, Thinking time, the rewrite engine, and Custom instructions.
+- **Answers:** Hints on the bar, Instant answers, Search the web, the full and
+  instant answer models, Thinking time, the rewrite engine, and Custom
+  instructions.
 - **Audio and language:** Spoken language, Translate what they say, and
   **Don't transcribe my side**, which stops transcribing your microphone. The
   other side is always heard.
@@ -88,8 +89,8 @@ Then start the copilot in the meeting as usual:
   now, or its circle to tick it yourself. While the panel is open, suggestions
   appear there under **Ask next** instead of on the bar. Ending the meeting
   says how many questions are still open.
-- **Ask AI knows the plan.** Its lines draw on your questions and what has
-  been learned so far.
+- **Ask AI knows the plan.** Its lines, and the answers to what you type,
+  draw on your questions and what has been learned so far.
 - **The notes answer them.** The wrap-up lists each question with its answer
   or what is still unclear, then **Where this leaves you** for the decision
   you described. The follow-up email asks for what is missing.
@@ -125,6 +126,26 @@ does not reach other apps, including chat apps that use it to send.
 
 ## What you see
 
+- **Hints, on the bar.** Without a keypress, the bar shows one short line when
+  a glance would help, and nothing when it would not: what a term the other
+  side just used means in this conversation (**SLA**, **SOC 2 Type II**), a
+  fact from your documents, your brain, or the call that you need right now,
+  or the point to make when they ask you something or push back. A fast model
+  decides this in context from your profile, your knowledge, and what you
+  have said yourself; there is no list of terms, and most lines get no hint.
+  A hint is a note to yourself, never a sentence to read out. A small mark
+  says whether a fact or point rests on your own material or on general
+  knowledge. Each hint leaves after about nine seconds, or with **✕**, and
+  nothing is shown twice in a meeting. Press <kbd>Ctrl</kbd> + <kbd>Enter</kbd>
+  on a fact or a point for the full line to say, which makes that point and
+  is already drafted. Hints never cover a line you are saying or a panel you
+  are reading. They need the **Claude API** or **OpenAI API** engine, and
+  **Hints on the bar**, under Advanced, Answers, turns them off.
+- **The panel opens when you ask for it.** The chevron, the settings button,
+  a typed question, a quick action, **Catch me up**, and a second
+  <kbd>Ctrl</kbd> + <kbd>Enter</kbd> open it. Nothing the copilot notices
+  opens it by itself, with one exception: when your side is not transcribed,
+  a line to say opens in the panel because the bar cannot follow your voice.
 - **The line to say, on the bar.** An answer you are meant to say does not open
   the panel. The bar widens to show the phrase to say now and, under it, the
   next one. Words fade as you say them and the next phrase moves up, whether
@@ -138,8 +159,10 @@ does not reach other apps, including chat apps that use it to send.
   arrow on the bar, opens the panel with the researched answer, sources, and
   rewrites. If they have said more since, the shortcut asks for a new line
   instead. The panel otherwise opens only for what you ask to read, such as a
-  recap or a typed question, when no line could be drafted, and for every
-  answer when your side is not transcribed. An automatic answer joins it when it is already open.
+  recap or a typed question, and for every answer when your side is not
+  transcribed. When no quick draft was written, the line on the bar is the
+  answer's opening paragraph. An automatic answer joins the panel when it is
+  already open.
 - **Instant and researched answers.** Every answer streams in two lanes. A fast
   model drafts a line you can say in about a second. Meanwhile the main model
   researches, using web search when needed, and streams a verified answer with
@@ -169,14 +192,18 @@ does not reach other apps, including chat apps that use it to send.
   nothing waits for the other side to stop talking, and the bar tints **Ask
   AI** to show the mode. Transcript, insights, and notes work the same in
   both.
-- **Live insights.** In the panel: the current topic, a short summary, any unanswered
-  question directed at you as a card you can click to answer, and suggested
-  prompts. Insights also tell a conversation you take part in from a
+- **Live insights.** In the panel: the current topic, a short summary, and any
+  unanswered question directed at you as a card you can click to answer. Insights also tell a conversation you take part in from a
   presentation or a video or podcast you are watching; in the latter two,
   automatic answers pause and the panel says so, while insights and notes
   continue.
-- **Quick actions.** What should I say?, Follow-up questions, Recap so far,
-  Fact-check, and Explain my screen.
+- **Typed questions.** What you type in the panel is answered for you to
+  read: the answer in a sentence or two, then a few bullets if they add
+  something. It is never written as a line to say and never ends with a
+  question for the other side, and your written answers are not used for it.
+- **Quick actions.** Catch me up, Recap, Fact-check, Follow-ups, and My
+  screen, in one row above the ask box. Each is answered to be read. The line
+  to say is asked for on the bar.
 - **Transcript.** Everything said, labeled **You** (your microphone) and
   **Them** (system audio). When more than one person speaks on the other side,
   the copilot tells their voices apart and labels them **Them A**, **Them B**,
@@ -198,20 +225,23 @@ does not reach other apps, including chat apps that use it to send.
 - **Several answers at once.** In the panel, a new answer no longer stops the one being
   written: the earlier one keeps streaming just below it, so the first half of
   a two-part question is not lost.
-- **Goal and checklist.** Each meeting type has a short checklist (a sales
-  call: their problem, budget, decision maker, timeline, next step). Type a
-  **Goal for this meeting** in the in-call settings sheet, such as "get a second meeting, ask
-  about budget", and each part joins the list. Items tick themselves off as
-  the conversation covers them. The goal is cleared when the meeting ends.
-- **You promised.** When you commit to something ("I'll send that Friday"),
-  it appears under **You promised** and is saved with the notes as a
-  commitment you can tick off later.
-- **Alerts.** Shown alone under the bar, once any line you are saying is done.
-  While you are only listening, the copilot alerts you when
-  someone says your name, with what was said in the 30 seconds before and
-  **What should I say?**. Set **Your name** in settings; it defaults to your
-  Windows account name. It also flags a figure you state that your own
-  documents contradict.
+- **Goal.** Each meeting type has a short list of what a call should cover (a
+  sales call: their problem, budget, decision maker, timeline, next step).
+  Type a **Goal for this meeting** in the in-call settings sheet, such as "get
+  a second meeting, ask about budget", and each part joins it. The list is
+  not shown: lines to say steer toward what has not been covered yet. The
+  goal is cleared when the meeting ends.
+- **Commitments.** When you commit to something ("I'll send that Friday"), it
+  is saved with the notes and goes with the meeting to Leadlord HQ or your
+  webhook, where it is followed up. The copilot keeps no task list of its
+  own.
+- **Alerts.** One line on the bar, once any line you are saying is done.
+  While you are only listening, the copilot alerts you when someone says your
+  name; <kbd>Ctrl</kbd> + <kbd>Enter</kbd> asks what to say. Set **Your name**
+  in settings; it defaults to your Windows account name. It also flags a
+  figure you state that your own documents contradict. A panel you already
+  have open shows the alert in full, with what was said in the 30 seconds
+  before.
 - **Notes.** Type `note: they renew in March` in the ask box to keep
   something. Notes appear in the transcript and are worked into the summary.
 - **Before you start.** Once the copilot knows who is on the call, from a
@@ -226,14 +256,18 @@ does not reach other apps, including chat apps that use it to send.
   Lines in another language get a translation under them in the transcript,
   and the line to say comes with its meaning. **Spoken language** fixes the
   language transcription expects; it applies from the next meeting.
-- **Wrap-up.** When a session ends on its own, the copilot writes notes
-  with a summary, key points, decisions, action items, open questions, a
-  section for the meeting type, and, when you took part in a conversation, a
-  ready-to-send follow-up email with its subject line. When you end it
-  yourself with **✕**, the bar closes at once and a small **Notes ready** bar
-  appears when the notes are saved, with **Wrap-up** and **Draft email**; it
-  leaves by itself after 25 seconds.
-  The wrap-up shows them with **Draft email**, which opens the email as a
+- **When the meeting ends.** The copilot writes notes with a summary, key
+  points, decisions, action items, open questions, a section for the meeting
+  type, and, when you took part in a conversation, a ready-to-send follow-up
+  email with its subject line. When you end it yourself with **✕**, the bar
+  closes at once; when a session ends on its own, a small bar says the notes
+  are being written. Once they are saved, the AgentDictate window opens on
+  that meeting's page, with **Draft email**, **Copy email**, **Copy notes**,
+  and **Send to Leadlord** on it, and the copilot closes. Writing the summary
+  can take up to a minute.
+- **Wrap-up.** Where the AgentDictate window cannot be opened, a small **Notes
+  ready** bar appears instead, with **Wrap-up** and **Draft email**; it leaves
+  by itself. The wrap-up shows the notes with **Draft email**, which opens the email as a
   draft in your mail app (Outlook, when it handles email links) and never sends
   it, **Copy email**, **Open notes**, and the full transcript one tab away. An
   email too long for a mail link opens with its subject, and its text waits on
@@ -253,18 +287,17 @@ does not reach other apps, including chat apps that use it to send.
   saves it with them. **Delete**, then **Confirm delete**, moves its
   notes to the Recycle Bin, where they can be restored. Type a question in the
   search box and press <kbd>Enter</kbd> or **Ask** to have it answered from
-  every saved meeting, with the meeting each fact comes from. **You still
-  owe** lists unticked commitments across meetings; **People** filters the
-  list to one person. An opened meeting also shows your commitments, your
-  notes, and **How you spoke** (your share of the words, longest stretch,
-  questions, filler words); **Copy notes** copies everything but the
-  transcript.
+  every saved meeting, with the meeting each fact comes from. **People**
+  filters the list to one person. An opened meeting also shows the notes you
+  typed; **Copy notes** copies everything but the transcript, your
+  commitments included. The page keeps no list of what you owe: that is
+  followed up where the meeting is sent.
 - **Webhook.** Paste an address into **Send finished meetings to** and each
   finished meeting is posted there as JSON (title, people, summary,
   commitments, notes, transcript), for a CRM, Notion, Zapier, or Make.
-- **Send to Leadlord.** Once Leadlord's HQ tool is set up (below), a finished
-  meeting's wrap-up and each meeting on the Meetings page offer **Send to
-  Leadlord**. It asks for a second click, since it shares the whole
+- **Send to Leadlord.** Once Leadlord's HQ tool is set up (below), each
+  meeting on the Meetings page, which opens by itself when a meeting ends,
+  offers **Send to Leadlord**; so does the wrap-up. It asks for a second click, since it shares the whole
   conversation: HQ lists the meeting with its transcript, writes a recap, posts
   it in Discord, and updates the company Brain. Nothing is sent otherwise.
   Sending a meeting again does not duplicate it, and retries a recap that
@@ -279,7 +312,10 @@ Choose **Company knowledge** in Settings, under Meeting Copilot, Advanced,
 Connections: **Personal HQ**, **Leadlord**, or **None**.
 With a brain selected, each answer reads up to two relevant live pages, retaining
 their source and revision. Both the instant and researched answers receive those
-excerpts, alongside your own documents. The separate **Remember past
+excerpts, alongside your own documents. So does each hint: what the brain
+holds about what was just said is where a fact on the bar most often comes
+from. A brain that cannot be read costs a hint only that; the failure is
+reported when you ask for an answer. The separate **Remember past
 meetings** preference still controls retrieval from earlier meetings. A failed
 brain connection is reported and never treated as an empty brain.
 

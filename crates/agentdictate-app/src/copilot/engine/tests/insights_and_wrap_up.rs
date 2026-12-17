@@ -956,3 +956,43 @@ fn sessions_end_on_their_own_once_the_meeting_is_over_and_quiet() {
     engine.paused = false;
     assert!(engine.tick());
 }
+
+#[test]
+fn a_finished_meeting_opens_on_the_meetings_page_instead_of_a_wrap_up() {
+    let (mut engine, incoming, events, _requests, _directory) = harness(CopilotSettings {
+        auto_answer: false,
+        live_insights: false,
+        ..CopilotSettings::default()
+    });
+    for (index, (speaker, text)) in [
+        (Speaker::Them, "Can we start with a pilot?"),
+        (Speaker::Me, "Yes, thirty days with ten seats."),
+        (Speaker::Them, "Great, send the details."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        engine.publish(TranscriptLine {
+            id: index as u64 + 1,
+            speaker,
+            text: text.into(),
+            at_ms: index as u64 * 2_000,
+            voice: None,
+        });
+    }
+    super::MEETINGS_PAGE.with(|page| *page.borrow_mut() = Some(Vec::new()));
+    let notes_dir = engine.services.notes_dir.clone();
+    // Nothing waits on the user: the session is over once the page is open.
+    engine.finish(&incoming, true);
+    let opened = super::MEETINGS_PAGE.with(|page| page.borrow_mut().take().unwrap());
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].ends_with(".md"));
+    assert!(notes_dir.join(&opened[0]).is_file());
+    let events = events.lock().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, CopilotEvent::NotesSaved { .. }))
+    );
+    assert_eq!(events.last(), Some(&CopilotEvent::Exit));
+}

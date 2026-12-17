@@ -21,8 +21,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agentdictate_core::{
-    CallView, CopilotAction, CopilotEvent, CopilotInsights, CopilotProvider, CopilotSettings,
-    MeetingNotes, ModelChoice, PlanReading, Speaker,
+    CallView, CopilotAction, CopilotEvent, CopilotHint, CopilotInsights, CopilotProvider,
+    CopilotSettings, MeetingNotes, ModelChoice, PlanReading, Speaker,
 };
 
 use super::knowledge::Knowledge;
@@ -130,6 +130,11 @@ pub(crate) trait Platform: Send + Sync {
     fn meeting_signal(&self) -> Option<String>;
     fn copy_text(&self, text: &str);
     fn open(&self, target: &str);
+    /// Opens the saved meeting, by its notes file's name, on the Meetings
+    /// page of the main window; `false` when that cannot be done here.
+    fn open_meeting(&self, _notes_file: &str) -> bool {
+        false
+    }
 }
 
 /// A capture of the meeting app's window.
@@ -264,4 +269,13 @@ pub(crate) enum EngineMsg {
     },
     /// The calendar's meeting for now, if it has one.
     Calendar(Option<super::calendar::CalendarEvent>),
+    /// Whether a glance would help with what the other side said, and what
+    /// to show; a newer request makes this one stale.
+    HintRead {
+        seq: u64,
+        question: String,
+        hint: Option<CopilotHint>,
+        /// The user was only listening when it was asked for.
+        only_listening: bool,
+    },
 }

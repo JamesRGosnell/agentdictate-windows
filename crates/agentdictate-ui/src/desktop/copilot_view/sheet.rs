@@ -181,7 +181,7 @@ impl CopilotWindow {
                     .child(section_label("Goal for this meeting"))
                     .child(text_area("copilot-goal", &self.goal, cx))
                     .child(hint(
-                        "Each part becomes a checklist item that ticks itself off. Cleared when the meeting ends.",
+                        "Lines to say steer toward the parts not covered yet. Cleared when the meeting ends.",
                     ))
                     .child(
                         h_flex().child(

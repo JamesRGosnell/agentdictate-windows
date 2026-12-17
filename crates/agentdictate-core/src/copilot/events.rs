@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CopilotInsights, CopilotMode, CopilotSettings, MeetingPlan, ModelChoice, RewriteStyle, Speaker,
-    TranscriptLine, VoiceNames, utterance_similarity,
+    CopilotHint, CopilotInsights, CopilotMode, CopilotSettings, MeetingPlan, ModelChoice,
+    RewriteStyle, Speaker, TranscriptLine, VoiceNames, utterance_similarity,
 };
 
 /// One-click requests offered under the copilot bar.
@@ -255,6 +255,8 @@ pub enum CopilotEvent {
     },
     /// Something that needs the user's eye now.
     Alert(CopilotAlert),
+    /// One short line for the bar, shown without being asked for.
+    Hint(CopilotHint),
     /// What to know going in: the last meeting with these people and what
     /// is still owed, in Markdown.
     Brief(String),

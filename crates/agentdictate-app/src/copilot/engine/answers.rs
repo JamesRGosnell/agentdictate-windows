@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agentdictate_core::{
-    AnswerStatus, BrainSource, CopilotEffort, CopilotEvent, CopilotProvider, CopilotSettings,
-    Grounding, INSTANT_GUIDANCE, QuickAction, RewriteEngine, RewriteStyle, Speaker, WrittenChoice,
-    answer_system_prompt, answer_user_prompt, call_state_context, combined_answer,
-    detected_question_instruction, only_listening, plan_context, render_transcript,
+    AnswerStatus, BrainSource, CopilotEffort, CopilotEvent, CopilotHint, CopilotProvider,
+    CopilotSettings, Grounding, HintKind, INSTANT_GUIDANCE, QuickAction, READ_INSTANT_GUIDANCE,
+    RewriteEngine, RewriteStyle, Speaker, WrittenChoice, answer_system_prompt, answer_user_prompt,
+    call_state_context, combined_answer, detected_question_instruction, hint_instruction,
+    only_listening, parse_hint, plan_context, point_instruction, render_transcript,
     researched_guidance, rewrite_instruction, split_grounding, turn_candidate,
     turn_likely_question, typed_question_instruction, written_answer_instruction, written_choice,
 };
@@ -40,8 +41,18 @@ const PRIME_MIN_CHARS: usize = 4_000;
 pub(super) const GHOST_TTL: Duration = Duration::from_secs(20);
 
 /// Substantive non-question lines of at least this many words (such as
-/// objections) also trigger a ghost pre-draft on billed API providers.
+/// objections) are also worth a hint on billed API providers.
 const GHOST_MIN_WORDS: usize = 6;
+
+/// How much of the conversation a hint reads: what was just said matters,
+/// and a short request comes back sooner.
+const HINT_TRANSCRIPT_CHARS: usize = 6_000;
+
+/// Hints shown closer together than this would flicker on the bar.
+const HINT_GAP: Duration = Duration::from_secs(4);
+
+/// How many shown hints the model is reminded of.
+const HINTS_REMEMBERED: usize = 40;
 
 /// The Claude model that rewrites through the claude CLI.
 const CLAUDE_REWRITE_MODEL: &str = "sonnet";
@@ -294,10 +305,10 @@ impl Engine {
         self.keep_answer(id, title, text);
     }
 
-    /// Silently pre-drafts the spoken line while `auto_answer` is off on billed
-    /// API providers so `Ctrl+Enter` reveals a full-intelligence answer at 0 ms.
+    /// Silently pre-drafts the line behind a hint's point while `auto_answer`
+    /// is off on billed API providers, so `Ctrl+Enter` reveals it at 0 ms.
     /// Never runs web search or research unless the user actually asks.
-    pub(super) fn consider_ghost_turn(&mut self, text: &str) {
+    fn consider_ghost_turn(&mut self, text: &str) {
         let text = text.trim();
         if self.settings.auto_answer
             || self.ending
@@ -341,6 +352,192 @@ impl Engine {
                 promoted: false,
             });
         }
+    }
+
+    /// Asks the instant model whether one glance would help with what the
+    /// other side just said: what a term means, a fact from the user's own
+    /// material, or the point to make. Its answer is usually nothing.
+    pub(super) fn consider_hint(&mut self, text: &str) {
+        let text = text.trim();
+        if !self.settings.hints
+            || self.ending
+            || !matches!(
+                self.settings.provider,
+                CopilotProvider::AnthropicApi | CopilotProvider::OpenaiApi
+            )
+            || !(turn_candidate(text) || text.split_whitespace().count() >= GHOST_MIN_WORDS)
+        {
+            return;
+        }
+        if self
+            .hint_asked
+            .as_ref()
+            .is_some_and(|(asked, at)| at.elapsed() <= GHOST_TTL && same_question(asked, text))
+        {
+            return;
+        }
+        // Only the newest thing said is worth a glance.
+        if let Some(cancel) = self.hint_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.hint_seq += 1;
+        let seq = self.hint_seq;
+        self.hint_asked = Some((text.to_owned(), Instant::now()));
+        self.hint_answered = false;
+        let listening = !self.insights.situation.user_takes_part()
+            || only_listening(&self.transcript, self.elapsed_ms());
+        let mut transcript = render_transcript(
+            &self.transcript,
+            &self.roster.names(),
+            HINT_TRANSCRIPT_CHARS,
+        );
+        for (speaker, label) in [(Speaker::Them, "Them"), (Speaker::Me, "Me")] {
+            let words = self.unfinished_words(speaker);
+            if words.is_empty() {
+                continue;
+            }
+            if !transcript.is_empty() && !transcript.ends_with('\n') {
+                transcript.push('\n');
+            }
+            transcript.push_str(&format!("{label} (still speaking): {words}\n"));
+        }
+        let knowledge = self.knowledge_for(&AnswerKind::Detected {
+            question: text.to_owned(),
+            automatic: true,
+        });
+        let mut settings = self.settings.clone();
+        settings.set_answer_model(self.settings.fast_model());
+        let instruction = hint_instruction(&self.hints_shown, listening);
+        let mut request = AnswerRequest {
+            // The instant lane's own prefix, so its cached copy is reused.
+            system: answer_system_prompt(&self.settings, self.knowledge.primer()),
+            user: String::new(),
+            image_jpeg: None,
+            model: settings.answer_model(),
+            effort: CopilotEffort::None,
+            web_search: false,
+            max_output_tokens: 80,
+            cache_key: format!("{}-instant", self.session_key),
+        };
+        if self.settings.provider == CopilotProvider::AnthropicApi {
+            self.last_cache_touch = Some(Instant::now());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.hint_cancel = Some(Arc::clone(&cancel));
+        self.hints_in_flight += 1;
+        let providers = Arc::clone(&self.services.providers);
+        let brain = Arc::clone(&self.services.brain);
+        let brain_settings = self.settings.clone();
+        let messages = self.messages.clone();
+        let question = text.to_owned();
+        let failed = messages.clone();
+        let spawned = std::thread::Builder::new()
+            .name("copilot-hint".into())
+            .spawn(move || {
+                let started = Instant::now();
+                // What the selected brain knows about what they just said
+                // is where a fact worth a glance most often comes from. A
+                // brain that cannot be read costs the hint only that: the
+                // answer the user asks for is where its failure is reported.
+                let knowledge = match (brain_settings.brain_source != BrainSource::None)
+                    .then(|| brain(&brain_settings, &question))
+                {
+                    Some(Ok(context)) => format!("{context}\n{knowledge}"),
+                    Some(Err(error)) => {
+                        tracing::warn!(%error, "the brain could not be read for a hint");
+                        knowledge
+                    }
+                    None => knowledge,
+                };
+                let brain_ms = started.elapsed().as_millis() as u64;
+                request.user = answer_user_prompt(&transcript, &instruction, false, &knowledge);
+                let hint = providers(&settings)
+                    .and_then(|provider| complete(provider.as_ref(), &request, &cancel))
+                    .map_err(|error| {
+                        if !cancel.load(Ordering::Relaxed) {
+                            tracing::warn!(%error, "copilot hint failed");
+                        }
+                    })
+                    .ok()
+                    .and_then(|reply| parse_hint(&reply));
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    brain_ms,
+                    hint = hint.is_some(),
+                    "copilot hint judged"
+                );
+                let _ = messages.send(EngineMsg::HintRead {
+                    seq,
+                    question,
+                    hint,
+                    only_listening: listening,
+                });
+            });
+        if spawned.is_err() {
+            let _ = failed.send(EngineMsg::HintRead {
+                seq,
+                question: String::new(),
+                hint: None,
+                only_listening: listening,
+            });
+        }
+    }
+
+    /// Shows a hint the model found worth a glance, unless the moment has
+    /// passed. A point also gets its line drafted out of sight.
+    pub(super) fn handle_hint_read(
+        &mut self,
+        seq: u64,
+        question: &str,
+        hint: Option<CopilotHint>,
+        only_listening: bool,
+    ) {
+        self.hints_in_flight = self.hints_in_flight.saturating_sub(1);
+        let Some(hint) = hint else {
+            return;
+        };
+        let key = hint.key();
+        if seq != self.hint_seq
+            || self.ending
+            || self.hints_shown.contains(&key)
+            || (only_listening && hint.kind != HintKind::Term)
+            // The user has answered: the point to make has been made.
+            || (self.hint_answered && hint.kind == HintKind::Point)
+            || self
+                .last_hint_at
+                .is_some_and(|at| at.elapsed() < HINT_GAP)
+        {
+            return;
+        }
+        self.hints_shown.push(key);
+        if self.hints_shown.len() > HINTS_REMEMBERED {
+            self.hints_shown.remove(0);
+        }
+        self.last_hint_at = Some(Instant::now());
+        tracing::info!(kind = ?hint.kind, "copilot hint shown");
+        let point = (hint.kind == HintKind::Point).then(|| hint.text.clone());
+        (self.ui)(CopilotEvent::Hint(hint));
+        self.hint_point = point.map(|point| (point, Instant::now()));
+        if self.hint_point.is_some() {
+            self.consider_ghost_turn(question);
+        }
+    }
+
+    /// The point a hint put on the bar, while it is still what the line to
+    /// say should make.
+    fn fresh_point(&self) -> Option<&str> {
+        self.hint_point
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() <= GHOST_TTL)
+            .map(|(point, _)| point.as_str())
+    }
+
+    /// The user answered on their own: a point not yet shown has been made,
+    /// and the line behind one is stale.
+    pub(super) fn user_answered(&mut self) {
+        self.hint_answered = true;
+        self.hint_point = None;
+        self.drop_ghost();
     }
 
     fn discard_ghost(&mut self, mut ghost: GhostDraft) {
@@ -464,7 +661,16 @@ impl Engine {
         let (title, instruction, automatic, wants_screen) = match &kind {
             AnswerKind::Quick(action) => (
                 action.label().to_owned(),
-                action.instruction().to_owned(),
+                match self
+                    .fresh_point()
+                    .filter(|_| *action == QuickAction::WhatToSay)
+                {
+                    // The line makes the point the bar is showing.
+                    Some(point) => {
+                        format!("{} {}", point_instruction(point), action.instruction())
+                    }
+                    None => action.instruction().to_owned(),
+                },
                 false,
                 action.wants_screen(),
             ),
@@ -513,16 +719,18 @@ impl Engine {
                 gate: Arc::clone(&gate),
             });
         }
+        // A line to say, as against something the user asked to read.
+        let spoken = matches!(
+            kind,
+            AnswerKind::Quick(QuickAction::WhatToSay) | AnswerKind::Detected { .. }
+        );
         gate.send(CopilotEvent::AnswerStarted {
             id,
             title: title.clone(),
             used_screen: use_screen,
             model: model.clone(),
             automatic,
-            spoken: matches!(
-                kind,
-                AnswerKind::Quick(QuickAction::WhatToSay) | AnswerKind::Detected { .. }
-            ),
+            spoken,
         });
         let mut transcript = render_transcript(
             &self.transcript,
@@ -544,11 +752,14 @@ impl Engine {
             }
         }
         let knowledge = self.knowledge_for(&kind);
-        let call_state = if matches!(
+        let call_state = if matches!(kind, AnswerKind::Typed(_)) {
+            // A typed question knows the plan, but is not coached on tone:
+            // its answer is read, not said.
+            self.tracker.active().map(plan_context).unwrap_or_default()
+        } else if matches!(
             kind,
             AnswerKind::Quick(QuickAction::WhatToSay | QuickAction::FollowUps)
                 | AnswerKind::Detected { .. }
-                | AnswerKind::Typed(_)
         ) {
             let state = call_state_context(&self.insights.cue, &self.checklist);
             match self.tracker.active() {
@@ -572,19 +783,12 @@ impl Engine {
         };
         let known = Arc::clone(&self.knowledge);
         // Only a line to say may be one of the user's written answers: a
-        // recap or a fact-check is never replaced by one.
-        let written = Arc::new(
-            if matches!(
-                kind,
-                AnswerKind::Quick(QuickAction::WhatToSay)
-                    | AnswerKind::Detected { .. }
-                    | AnswerKind::Typed(_)
-            ) {
-                self.knowledge.written_answers().to_vec()
-            } else {
-                Vec::new()
-            },
-        );
+        // recap, a fact-check, or a typed question is never replaced by one.
+        let written = Arc::new(if spoken {
+            self.knowledge.written_answers().to_vec()
+        } else {
+            Vec::new()
+        });
         let brain = Arc::clone(&self.services.brain);
         let mut settings = self.settings.clone();
         if catch_up {
@@ -702,10 +906,16 @@ impl Engine {
                     };
                     let request = AnswerRequest {
                         system: system.clone(),
-                        user: format!(
-                            "{user}\n\n{choose}{}{INSTANT_GUIDANCE}",
-                            settings.mode.instant_note()
-                        ),
+                        user: if spoken {
+                            format!(
+                                "{user}\n\n{choose}{}{INSTANT_GUIDANCE}",
+                                settings.mode.instant_note()
+                            )
+                        } else {
+                            // What the user asked to read is never drafted
+                            // as a line to say to the other side.
+                            format!("{user}\n\n{READ_INSTANT_GUIDANCE}")
+                        },
                         image_jpeg: image.clone(),
                         model: fast_model,
                         // The first words matter most: no reasoning first.
@@ -899,7 +1109,7 @@ impl Engine {
                 let request = AnswerRequest {
                     system,
                     user: if has_draft {
-                        format!("{user}\n\n{}", researched_guidance(&draft))
+                        format!("{user}\n\n{}", researched_guidance(&draft, spoken))
                     } else {
                         user
                     },

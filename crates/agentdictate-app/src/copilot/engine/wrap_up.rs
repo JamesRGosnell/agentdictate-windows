@@ -118,17 +118,28 @@ impl Engine {
                     .as_deref()
                     .map(|email| EmailDraft::from_follow_up(email, &self.notes_title()));
                 self.send_webhook(&path, summary.as_deref(), follow_up.as_deref());
-                // A meeting ended by hand closes at once; its notes are
-                // announced on a small bar that goes away by itself.
-                (self.ui)(CopilotEvent::NotesSaved {
-                    path: path.to_string_lossy().into_owned(),
-                    summary,
-                    follow_up,
-                    quiet: user_ended,
-                });
-                self.notes_path = Some(path);
-                if !close_requested {
-                    self.wrap_up(incoming, user_ended);
+                // The finished meeting opens on the Meetings page, where its
+                // notes, its email, and sending it on are one click away.
+                let opened = !close_requested
+                    && path.file_name().is_some_and(|name| {
+                        self.services.platform.open_meeting(&name.to_string_lossy())
+                    });
+                if opened {
+                    self.notes_path = Some(path);
+                } else {
+                    // Where that page cannot be opened, a meeting ended by
+                    // hand closes at once and its notes are announced on a
+                    // small bar that goes away by itself.
+                    (self.ui)(CopilotEvent::NotesSaved {
+                        path: path.to_string_lossy().into_owned(),
+                        summary,
+                        follow_up,
+                        quiet: user_ended,
+                    });
+                    self.notes_path = Some(path);
+                    if !close_requested {
+                        self.wrap_up(incoming, user_ended);
+                    }
                 }
             }
             Err(error) => tracing::error!(%error, "could not save meeting notes"),

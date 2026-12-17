@@ -52,4 +52,22 @@ impl Platform for WindowsPlatform {
     fn open(&self, target: &str) {
         desktop::open(target);
     }
+
+    fn open_meeting(&self, notes_file: &str) -> bool {
+        let opened = std::env::current_exe().and_then(|executable| {
+            std::process::Command::new(executable.with_file_name("agentdictate.exe"))
+                .args(["--route", "meetings", "--meeting", notes_file])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        });
+        match opened {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, "the finished meeting could not be opened");
+                false
+            }
+        }
+    }
 }

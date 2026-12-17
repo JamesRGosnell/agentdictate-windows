@@ -13,7 +13,7 @@ use gpui::{
 };
 use gpui_component::h_flex;
 
-use crate::copilot::{COPILOT_PANEL_HEIGHT, CopilotShape, CopilotWindowHost};
+use crate::copilot::{COPILOT_LIVE_HEIGHT, CopilotShape, CopilotWindowHost};
 
 use super::CopilotWindow;
 
@@ -23,7 +23,11 @@ pub(super) const FONT: &str = "Segoe UI";
 pub(super) const FONT: &str = "Sans";
 
 pub(super) const GLASS: u32 = 0x111114f2;
-pub(super) const GLASS_RAISED: u32 = 0x1c1c21ff;
+/// The panel lets the meeting show through; the bar, which is small, does
+/// not need to.
+pub(super) const PANEL_GLASS: u32 = 0x111114d1;
+/// A card on the panel: a lift over its glass, not a wall behind it.
+pub(super) const GLASS_RAISED: u32 = 0xffffff12;
 pub(super) const BORDER: u32 = 0xffffff1a;
 pub(super) const HAIRLINE: u32 = 0xffffff12;
 pub(super) const HOVER: u32 = 0xffffff14;
@@ -205,7 +209,7 @@ impl LiveFit {
         Some(
             (self.chrome? + self.content?)
                 .ceil()
-                .clamp(LIVE_PANEL_MIN_HEIGHT, COPILOT_PANEL_HEIGHT),
+                .clamp(LIVE_PANEL_MIN_HEIGHT, COPILOT_LIVE_HEIGHT),
         )
     }
 }

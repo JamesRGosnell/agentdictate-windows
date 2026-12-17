@@ -928,7 +928,7 @@ pub(super) fn section(
     // opening when a meeting starts (8) are "Opens"; the microphone (6) is
     // "Don't transcribe my side" (13); system audio (7) is always on; and
     // the compact panel (9) is gone.
-    let toggles: [Option<Toggle>; 14] = [
+    let toggles: [Option<Toggle>; 15] = [
         None,
         Some((
             "Instant answers",
@@ -984,6 +984,13 @@ pub(super) fn section(
             !settings.capture_microphone,
             |s| s.capture_microphone = !s.capture_microphone,
         )),
+        Some((
+            "Hints on the bar",
+            "One short line appears by itself: what a term means, a fact from your \
+             documents, or the point to make. Needs the Claude API or OpenAI API engine",
+            settings.hints,
+            |s| s.hints = !s.hints,
+        )),
     ];
     let mut index = 0;
     let [
@@ -1001,6 +1008,7 @@ pub(super) fn section(
         screen,
         past_meetings,
         mute_my_side,
+        hints,
     ] = toggles.map(|toggle| {
         let row = toggle.map(|toggle| toggle_row(index, toggle, theme, cx));
         index += 1;
@@ -1145,6 +1153,7 @@ pub(super) fn section(
                 )
         });
         let answers = advanced_group("settings-group-copilot-advanced-answers", "Answers", theme)
+            .children(hints)
             .children(instant_answers)
             .children(web_search)
             .child(chip_row(

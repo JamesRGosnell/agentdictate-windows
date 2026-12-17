@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use agentdictate_core::{
     AnswerStatus, BrainSource, CopilotAction, CopilotEvent, CopilotInsights, CopilotProvider,
-    CopilotSettings, INSTANT_GUIDANCE, QuickAction, RewriteEngine, RewriteStyle, Situation,
-    Speaker, TranscriptLine, turn_judge_system_prompt,
+    CopilotSettings, HINT_GUIDANCE, HintKind, INSTANT_GUIDANCE, QuickAction, READ_INSTANT_GUIDANCE,
+    RewriteEngine, RewriteStyle, Situation, Speaker, TranscriptLine, turn_judge_system_prompt,
 };
 
 use crate::copilot::knowledge::Knowledge;
@@ -17,7 +17,10 @@ use crate::copilot::stream::StreamEvent;
 use super::super::answers::{ActiveAnswer, AnswerKind, MAX_BACKGROUND_ANSWERS};
 use super::super::insights::ANTHROPIC_CACHE_KEEPALIVE;
 use super::super::{EngineMsg, HotkeyCommand};
-use super::{Harness, after_a_pause, answers_started, drain, harness, wait_for_requests};
+use super::{
+    Harness, after_a_pause, answers_started, drain, harness, hints_shown, read_hint,
+    wait_for_requests,
+};
 
 #[test]
 fn a_rejected_answer_model_is_replaced_by_the_one_that_worked() {
@@ -485,7 +488,10 @@ fn assist_attaches_the_screen_and_typed_questions_use_the_answer_model() {
     let requests = requests.lock().unwrap();
     let researched: Vec<_> = requests
         .iter()
-        .filter(|request| !request.user.contains(INSTANT_GUIDANCE))
+        .filter(|request| {
+            !request.user.contains(INSTANT_GUIDANCE)
+                && !request.user.contains(READ_INSTANT_GUIDANCE)
+        })
         .collect();
     assert_eq!(researched.len(), 2);
     assert!(researched[0].image_jpeg.is_some());
@@ -497,7 +503,7 @@ fn assist_attaches_the_screen_and_typed_questions_use_the_answer_model() {
     assert!(
         researched[1]
             .user
-            .contains("My question: Who founded Anthropic?")
+            .contains("typed privately to you while the call goes on: Who founded Anthropic?")
     );
     assert_eq!(researched[1].model, "gpt-6-sol");
     // The instant draft sees the same screenshot.
@@ -744,11 +750,17 @@ fn ghost_pre_draft_reveals_instantly_on_assist_and_runs_research_only_when_revea
         2_000,
         Ok("We could probably build this ourselves in three months.".into()),
     );
-    // Ghost draft runs only the instant lane in the background; nothing
-    // appears on the bar and no researched call starts yet.
-    wait_for_requests(&requests, 1);
+    // The point to make goes on the bar, and the line behind it is drafted
+    // out of sight on the instant lane alone: no answer shows and no
+    // researched call starts yet.
+    read_hint(&mut engine, &incoming);
+    let hints = hints_shown(&events);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].kind, HintKind::Point);
+    assert_eq!(hints[0].text, "Ask what is driving build over buy");
+    wait_for_requests(&requests, 2);
     std::thread::sleep(Duration::from_millis(60));
-    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(requests.lock().unwrap().len(), 2);
     assert!(
         !events
             .lock()
@@ -770,9 +782,16 @@ fn ghost_pre_draft_reveals_instantly_on_assist_and_runs_research_only_when_revea
     );
     drain(&mut engine, &incoming);
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[0].user.contains(INSTANT_GUIDANCE));
-    assert!(!requests[1].user.contains(INSTANT_GUIDANCE));
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].user.ends_with(HINT_GUIDANCE));
+    // The line makes the point the bar showed.
+    assert!(requests[1].user.contains(INSTANT_GUIDANCE));
+    assert!(
+        requests[1]
+            .user
+            .contains("The point I want to make is: Ask what is driving build over buy.")
+    );
+    assert!(!requests[2].user.contains(INSTANT_GUIDANCE));
 }
 
 #[test]
@@ -789,7 +808,9 @@ fn unrevealed_ghost_pre_draft_never_shows_runs_no_research_and_stays_out_of_note
         2_000,
         Ok("What does your pricing structure look like?".into()),
     );
-    wait_for_requests(&requests, 1);
+    read_hint(&mut engine, &incoming);
+    wait_for_requests(&requests, 2);
+    assert!(engine.ghost.is_some());
     // The user answers on their own without pressing Ctrl+Enter.
     engine.handle_transcribed(
         Speaker::Me,
@@ -799,7 +820,7 @@ fn unrevealed_ghost_pre_draft_never_shows_runs_no_research_and_stays_out_of_note
     );
     drain(&mut engine, &incoming);
     assert!(engine.ghost.is_none());
-    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(requests.lock().unwrap().len(), 2);
     assert!(
         !events
             .lock()
@@ -871,4 +892,207 @@ fn anthropic_prompt_cache_keepalive_fires_only_when_active_and_due() {
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[2].max_output_tokens, 1);
     assert!(requests[2].system.contains("Facts."));
+}
+
+#[test]
+fn a_term_they_use_is_explained_once_on_the_bar_and_drafts_nothing() {
+    let (mut engine, incoming, events, requests, _directory) = harness(CopilotSettings {
+        provider: CopilotProvider::AnthropicApi,
+        auto_answer: false,
+        live_insights: false,
+        ..CopilotSettings::default()
+    });
+    engine.handle_transcribed(
+        Speaker::Them,
+        0,
+        2_000,
+        Ok("Our SLA covers ninety-nine point nine percent uptime.".into()),
+    );
+    read_hint(&mut engine, &incoming);
+    let hints = hints_shown(&events);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].kind, HintKind::Term);
+    assert_eq!(hints[0].label, "SLA");
+    // What a term means needs no line to say behind it.
+    assert!(engine.ghost.is_none());
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    {
+        let requests = requests.lock().unwrap();
+        assert!(requests[0].user.ends_with(HINT_GUIDANCE));
+        assert!(!requests[0].web_search);
+        assert!(requests[0].max_output_tokens <= 100);
+    }
+    // The same term again is not explained twice, and the model is told
+    // what it already showed.
+    engine.last_hint_at = None;
+    engine.handle_transcribed(
+        Speaker::Them,
+        30_000,
+        32_000,
+        Ok("And the SLA has credits if we ever miss it.".into()),
+    );
+    read_hint(&mut engine, &incoming);
+    assert_eq!(hints_shown(&events).len(), 1);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].user.contains("never to be repeated: sla."));
+}
+
+#[test]
+fn nothing_is_hinted_when_hints_are_off_or_the_engine_is_not_billed_by_use() {
+    for settings in [
+        CopilotSettings {
+            provider: CopilotProvider::AnthropicApi,
+            hints: false,
+            auto_answer: false,
+            live_insights: false,
+            ..CopilotSettings::default()
+        },
+        // The signed-in ChatGPT route has usage limits a hint for every
+        // line would run into.
+        CopilotSettings {
+            auto_answer: false,
+            live_insights: false,
+            ..CopilotSettings::default()
+        },
+    ] {
+        let (mut engine, incoming, events, requests, _directory) = harness(settings);
+        engine.handle_transcribed(
+            Speaker::Them,
+            0,
+            2_000,
+            Ok("Our SLA covers ninety-nine point nine percent uptime.".into()),
+        );
+        drain(&mut engine, &incoming);
+        assert!(hints_shown(&events).is_empty());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_point_is_not_shown_once_the_user_has_answered() {
+    let (mut engine, incoming, events, requests, _directory) = harness(CopilotSettings {
+        provider: CopilotProvider::AnthropicApi,
+        auto_answer: false,
+        live_insights: false,
+        ..CopilotSettings::default()
+    });
+    engine.handle_transcribed(
+        Speaker::Them,
+        0,
+        2_000,
+        Ok("What does your pricing structure look like?".into()),
+    );
+    wait_for_requests(&requests, 1);
+    // The user replies before the hint comes back.
+    engine.handle_transcribed(
+        Speaker::Me,
+        3_000,
+        5_000,
+        Ok("It's three hundred a month per team.".into()),
+    );
+    read_hint(&mut engine, &incoming);
+    drain(&mut engine, &incoming);
+    assert!(hints_shown(&events).is_empty());
+    assert!(engine.ghost.is_none());
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_typed_question_is_answered_to_be_read_not_said() {
+    let (mut engine, incoming, events, requests, directory) = harness(CopilotSettings {
+        mode: agentdictate_core::CopilotMode::Sales,
+        auto_answer: false,
+        live_insights: false,
+        ..CopilotSettings::default()
+    });
+    // A written answer is for what they say, never for what the user types.
+    let documents = directory.path().join("knowledge");
+    std::fs::create_dir_all(&documents).unwrap();
+    std::fs::write(
+        documents.join("playbook.md"),
+        "## \"What is an SLA?\"\nIt's our uptime promise.\n",
+    )
+    .unwrap();
+    engine.handle(EngineMsg::KnowledgeLoaded {
+        knowledge: Arc::new(Knowledge::load(&documents, None)),
+        fingerprint: 1,
+    });
+    engine.handle_action(CopilotAction::Ask("what's an SLA".into()));
+    drain(&mut engine, &incoming);
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, CopilotEvent::AnswerStarted { spoken: false, .. }))
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        assert!(request.user.contains("typed privately to you"));
+        assert!(!request.user.contains(INSTANT_GUIDANCE));
+        assert!(!request.user.contains("I wrote these answers ahead of time"));
+        // The sales note that ends every line with a question for them.
+        assert!(!request.user.contains("This is a B2B sales call."));
+    }
+    assert!(requests[0].user.ends_with(READ_INSTANT_GUIDANCE));
+    assert!(
+        requests[1]
+            .user
+            .contains("I'm already reading this quick answer")
+    );
+}
+
+#[test]
+fn a_fact_from_the_brain_reaches_the_bar_and_a_brain_that_fails_costs_only_that() {
+    let (mut engine, incoming, events, requests, _directory) = harness(CopilotSettings {
+        provider: CopilotProvider::AnthropicApi,
+        brain_source: BrainSource::PersonalHq,
+        auto_answer: false,
+        live_insights: false,
+        ..CopilotSettings::default()
+    });
+    engine.services.brain = Arc::new(|_, query| {
+        assert_eq!(query, "And what do you charge per seat?");
+        Ok("[HQ: Pricing, revision 4]\nGrowth plan: $49 per seat.".into())
+    });
+    engine.handle_transcribed(
+        Speaker::Them,
+        0,
+        2_000,
+        Ok("And what do you charge per seat?".into()),
+    );
+    read_hint(&mut engine, &incoming);
+    let hints = hints_shown(&events);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].kind, HintKind::Fact);
+    assert_eq!(hints[0].text, "Growth plan is $49 per seat");
+    assert_eq!(hints[0].grounding, Some(agentdictate_core::Grounding::Mine));
+    assert!(
+        requests.lock().unwrap()[0]
+            .user
+            .contains("[HQ: Pricing, revision 4]")
+    );
+    // A fact is not a point: no line is drafted behind it.
+    assert!(engine.ghost.is_none());
+
+    engine.services.brain = Arc::new(|_, _| Err("Personal HQ is offline".into()));
+    engine.last_hint_at = None;
+    engine.handle_transcribed(
+        Speaker::Them,
+        30_000,
+        32_000,
+        Ok("Our SLA covers ninety-nine point nine percent uptime.".into()),
+    );
+    read_hint(&mut engine, &incoming);
+    assert_eq!(hints_shown(&events).len(), 2);
+    // Only an answer the user asks for reports the brain's failure.
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, CopilotEvent::Notice(_)))
+    );
 }

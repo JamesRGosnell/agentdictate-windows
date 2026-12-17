@@ -119,6 +119,7 @@ impl CopilotWindow {
         let footer = h_flex()
             .w_full()
             .flex_none()
+            .flex_wrap()
             .gap(px(8.))
             .px(px(16.))
             .py(px(12.))

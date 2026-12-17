@@ -17,8 +17,8 @@ use std::{
 };
 
 use agentdictate_core::{
-    AnswerStatus, CopilotAction, CopilotEvent, CopilotSettings, ListenState, RewriteStyle, Speaker,
-    format_offset,
+    AlertKind, AnswerStatus, CopilotAction, CopilotAlert, CopilotEvent, CopilotHint,
+    CopilotSettings, HintKind, ListenState, RewriteStyle, Speaker, format_offset,
 };
 use gpui::{
     Context, Entity, IntoElement, KeyDownEvent, Render, ScrollHandle, Subscription, Window, div,
@@ -27,8 +27,9 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 
 use crate::copilot::{
-    AnswerCardModel, COPILOT_BAR_HEIGHT, COPILOT_PANEL_GAP, COPILOT_PANEL_HEIGHT,
-    COPILOT_TOP_MARGIN, COPILOT_WIDTH, CopilotEffect, CopilotViewModel, CopilotWindowHost,
+    AnswerCardModel, COPILOT_BAR_HEIGHT, COPILOT_LIVE_HEIGHT, COPILOT_PANEL_GAP,
+    COPILOT_PANEL_HEIGHT, COPILOT_TOP_MARGIN, COPILOT_WIDTH, CopilotEffect, CopilotViewModel,
+    CopilotWindowHost,
 };
 use crate::prompter::Prompter;
 
@@ -51,6 +52,24 @@ const JUST_SHOWN: Duration = Duration::from_millis(800);
 /// How long the end button waits for its confirming second click.
 const END_CONFIRM: Duration = Duration::from_secs(4);
 const NOTICE_TTL: Duration = Duration::from_secs(4);
+/// How long a hint stays on the bar: long enough to read at a glance twice.
+const HINT_TTL: Duration = Duration::from_secs(9);
+/// An alert is rarer and matters more, so it waits a little longer.
+const ALERT_HINT_TTL: Duration = Duration::from_secs(14);
+
+/// An alert as the one line the bar shows for it.
+fn alert_hint(alert: &CopilotAlert) -> CopilotHint {
+    CopilotHint {
+        kind: HintKind::Alert,
+        label: match alert.kind {
+            AlertKind::Mention => "They said your name",
+            AlertKind::Contradiction => "Check what you said",
+        }
+        .to_owned(),
+        text: alert.text.clone(),
+        grounding: None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
@@ -78,8 +97,10 @@ pub struct CopilotWindow {
     host: Rc<dyn CopilotWindowHost>,
     tab: Tab,
     panel_open: bool,
-    /// The panel opened by itself for an alert and shows only that.
-    alert_alone: bool,
+    /// When the hint on the bar appeared.
+    hint_shown: Option<Instant>,
+    /// The alert waiting in the model has had its line on the bar.
+    alert_hinted: bool,
     /// Send to Leadlord was clicked once and waits for a second click.
     confirm_leadlord: bool,
     prompting: Option<Prompting>,
@@ -173,7 +194,8 @@ impl CopilotWindow {
             // The session starts as the bar alone so it covers as little of
             // the meeting as possible; content opens the panel.
             panel_open: false,
-            alert_alone: false,
+            hint_shown: None,
+            alert_hinted: false,
             confirm_leadlord: false,
             prompting: None,
             morph: None,
@@ -227,12 +249,17 @@ impl CopilotWindow {
                         this.end_armed_at = None;
                         cx.notify();
                     }
+                    if this.hint_expired() {
+                        this.clear_hint();
+                        cx.notify();
+                    }
                     let animating = this.visible
                         && (matches!(
                             this.model.listen,
                             ListenState::Listening | ListenState::Starting
                         ) || this.model.answer_active()
                             || this.prompting.is_some()
+                            || this.hint_shown.is_some()
                             || this.model.ending);
                     if animating {
                         cx.notify();
@@ -289,13 +316,18 @@ impl CopilotWindow {
         };
         self.follow_words(&event);
         let corrected = self.newest_corrected();
-        let quiet = matches!(event, CopilotEvent::NotesSaved { quiet: true, .. });
-        let ending = !quiet
-            && matches!(
-                event,
-                CopilotEvent::Ending | CopilotEvent::NotesSaved { .. }
-            );
+        // The meeting is over: whatever was open gives way to a small bar
+        // that says the notes are being written, and then that they are
+        // ready. The wrap-up opens only when the user asks for it.
+        let ending = matches!(
+            event,
+            CopilotEvent::Ending | CopilotEvent::NotesSaved { .. }
+        );
         let alert = matches!(event, CopilotEvent::Alert(_));
+        let hinted = matches!(event, CopilotEvent::Hint(_));
+        if alert {
+            self.alert_hinted = false;
+        }
         if answer_started.is_some()
             && let Some(latest) = self.model.answers.last()
             && (latest.status.is_active() || latest.instant_active)
@@ -323,11 +355,20 @@ impl CopilotWindow {
                 return;
             }
         }
+        if hinted {
+            // A hint is for a free bar: never over a line being said,
+            // something being read, or a hidden copilot.
+            if self.bar_is_free() {
+                self.hint_shown = Some(Instant::now());
+            } else {
+                self.model.hint = None;
+            }
+        }
         if let Some((id, spoken, automatic)) = answer_started {
             // A line to say goes on the bar; only what the user is already
             // reading in the panel, or asked to read, belongs there. Without
             // the microphone the bar cannot follow them through it.
-            let reading = self.panel_open && !self.alert_alone && (automatic || self.typing);
+            let reading = self.panel_open && (automatic || self.typing);
             if !spoken || reading || !self.model.settings.capture_microphone {
                 self.stop_prompting(cx);
                 self.open_panel();
@@ -359,23 +400,12 @@ impl CopilotWindow {
         if alert && self.prompting.is_none() {
             self.show_alert(cx);
         }
-        if quiet {
-            // The meeting was ended by hand: only a small bar says the notes
-            // are ready.
+        if ending {
             self.panel_open = false;
-            self.alert_alone = false;
             self.settings_open = false;
             self.tab = Tab::Live;
             self.prompting = None;
-            self.stop_typing(false, cx);
-            self.set_visible(true, cx);
-        }
-        if ending {
-            // The wrap-up is shown even if the copilot was hidden or collapsed.
-            self.panel_open = true;
-            self.alert_alone = false;
-            self.settings_open = false;
-            self.tab = Tab::Live;
+            self.clear_hint();
             self.stop_typing(false, cx);
             self.set_visible(true, cx);
         }
@@ -407,9 +437,13 @@ impl CopilotWindow {
             return;
         };
         if only_research {
-            // Nothing was written to be said: this is for reading.
+            // Nothing was written to be said: this is for reading, which
+            // the user gets by asking, never by an answer nobody asked for.
             self.prompting = None;
-            self.open_panel();
+            self.morph = Some(Instant::now());
+            if !automatic {
+                self.open_panel();
+            }
             return;
         }
         if prompting.upcoming == Some(id) && failed && automatic {
@@ -428,26 +462,68 @@ impl CopilotWindow {
     /// Opens the panel on its newest answer.
     fn open_panel(&mut self) {
         self.panel_open = true;
-        self.alert_alone = false;
+        self.clear_hint();
         self.settings_open = false;
         self.tab = Tab::Live;
         self.body_scroll.set_offset(gpui::point(px(0.), px(0.)));
     }
 
-    /// An alert is worth interrupting for, hidden or collapsed, but not worth
-    /// the whole panel.
+    /// An alert is worth a glance, hidden or collapsed, but never the panel:
+    /// it goes on the bar as one line. A panel already open shows it in full.
     fn show_alert(&mut self, cx: &mut Context<Self>) {
-        let alone = !self.panel_open || self.alert_alone;
-        self.open_panel();
-        self.alert_alone = alone;
         self.set_visible(true, cx);
+        if self.panel_open || self.alert_hinted {
+            return;
+        }
+        let Some(alert) = &self.model.alert else {
+            return;
+        };
+        self.model.hint = Some(alert_hint(alert));
+        self.hint_shown = Some(Instant::now());
+        self.alert_hinted = true;
     }
 
     fn close_alert(&mut self) {
         self.model.alert = None;
-        if std::mem::take(&mut self.alert_alone) {
-            self.panel_open = false;
+    }
+
+    /// Whether the bar shows only its controls, so a hint may take it.
+    fn bar_is_free(&self) -> bool {
+        self.visible
+            && self.prompting.is_none()
+            && !self.panel_open
+            && !self.typing
+            && !self.model.ending
+            && self.model.notes_path.is_none()
+    }
+
+    fn hint_expired(&self) -> bool {
+        let ttl = match self.model.hint.as_ref().map(|hint| hint.kind) {
+            Some(HintKind::Alert) => ALERT_HINT_TTL,
+            _ => HINT_TTL,
+        };
+        self.hint_shown.is_some_and(|shown| shown.elapsed() >= ttl)
+    }
+
+    /// Takes the hint off the bar. An alert that had its glance is done
+    /// with, unless the panel is showing it in full.
+    fn clear_hint(&mut self) {
+        self.hint_shown = None;
+        if let Some(hint) = self.model.hint.take()
+            && hint.kind == HintKind::Alert
+            && !self.panel_open
+        {
+            self.model.alert = None;
         }
+    }
+
+    /// The hint on the bar, if one is showing.
+    #[cfg(feature = "test-support")]
+    pub fn hinted(&self) -> Option<CopilotHint> {
+        self.model
+            .hint
+            .clone()
+            .filter(|_| self.hint_shown.is_some())
     }
 
     /// The assist shortcut: asks what to say or, pressed again while that
@@ -478,8 +554,13 @@ impl CopilotWindow {
 
     fn start_prompting(&mut self, answer: u64) {
         self.model.drop_planned(Some(answer));
+        // A hint on the bar is as wide as its words, not as the controls.
+        let hinting = self.hint_shown.is_some();
+        self.hint_shown = None;
+        self.model.hint = None;
         if self.prompting.is_none() {
             if self.morph.is_none()
+                && !hinting
                 && let Some(bar) = self.shape.borrow().bar
             {
                 self.controls_width = f32::from(bar.size.width) + 2.0;
@@ -495,7 +576,6 @@ impl CopilotWindow {
             self.model.alert = None;
         }
         self.panel_open = false;
-        self.alert_alone = false;
         self.settings_open = false;
         self.prompting = Some(Prompting {
             answer,
@@ -642,9 +722,15 @@ impl CopilotWindow {
         if first_run {
             220.0
         } else if self.live_body_shown() {
-            self.live_fit.get().height().unwrap_or(COPILOT_PANEL_HEIGHT)
-        } else {
+            self.live_fit.get().height().unwrap_or(COPILOT_LIVE_HEIGHT)
+        } else if self.settings_open
+            || self.tab == Tab::Transcript
+            || self.model.ending
+            || self.model.notes_path.is_some()
+        {
             COPILOT_PANEL_HEIGHT
+        } else {
+            COPILOT_LIVE_HEIGHT
         }
     }
 
@@ -657,13 +743,18 @@ impl CopilotWindow {
             && self.tab == Tab::Live
             && !self.model.ending
             && self.model.notes_path.is_none()
-            && (self.model.answers.is_empty() || self.alert_alone)
+            && self.model.answers.is_empty()
     }
 
-    /// Whether only the notes-ready bar is shown: the meeting was ended by
-    /// hand and the wrap-up has not been opened.
+    /// Whether only the notes-ready bar is shown: the notes are saved and
+    /// the wrap-up has not been opened.
     fn notes_ready_shown(&self) -> bool {
-        self.model.notes_quiet && self.model.notes_path.is_some() && !self.panel_open
+        self.model.notes_path.is_some() && !self.panel_open
+    }
+
+    /// Whether only a bar saying the notes are being written is shown.
+    fn writing_notes_shown(&self) -> bool {
+        self.model.ending && self.model.notes_path.is_none() && !self.panel_open
     }
 
     fn desired_size(&self) -> (f32, f32) {
@@ -814,6 +905,8 @@ impl Render for CopilotWindow {
             // The panel shows the line with everything else.
             self.prompting = None;
             self.morph = None;
+            self.hint_shown = None;
+            self.model.hint = None;
         }
         if self.morph.is_some_and(|morph| morph.elapsed() >= MORPH) {
             self.morph = None;
@@ -825,6 +918,8 @@ impl Render for CopilotWindow {
         }
         let bar = if self.notes_ready_shown() {
             self.render_notes_ready(cx).into_any_element()
+        } else if self.writing_notes_shown() {
+            self.render_writing_pill().into_any_element()
         } else {
             self.render_bar(window, cx).into_any_element()
         };

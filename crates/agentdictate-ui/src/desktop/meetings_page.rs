@@ -11,7 +11,7 @@ use gpui_component::{
 use crate::action::action_button;
 use crate::{
     MeetingDetailViewModel, MeetingNoteViewModel, MeetingsAnswer, MeetingsViewModel,
-    OpenPromiseViewModel, PersonViewModel, Route, ThemeTokens, WorkspaceAction,
+    PersonViewModel, Route, ThemeTokens, WorkspaceAction,
 };
 
 use super::{SettingsShell, gpui_color, meeting_prep, single_line::single_line_clip};
@@ -60,8 +60,6 @@ pub(super) fn surface(
                 plan,
                 preparable,
                 people: meetings.people(),
-                open: meetings.open_promises(),
-                trend: meetings.talk_trend(),
                 answer: meetings.answer.clone(),
                 feedback: state.feedback,
             };
@@ -97,24 +95,20 @@ impl SettingsShell {
     }
 }
 
-/// What the list shows besides the meetings: who they were with, what is
-/// still owed, how the user has been speaking, and the latest answer.
+/// What the list shows besides the meetings: who they were with and the
+/// latest answer. What was promised lives where the meeting is sent on to.
 struct ListExtras {
     /// The prepared meeting, or the box it is prepared in.
     plan: Option<gpui::Div>,
     /// Nothing is prepared, so the page offers to.
     preparable: bool,
     people: Vec<PersonViewModel>,
-    open: Vec<OpenPromiseViewModel>,
-    trend: Option<String>,
     answer: Option<MeetingsAnswer>,
     feedback: Option<String>,
 }
 
 /// People shown as chips before the rest are left to search.
 const MAX_PEOPLE_CHIPS: usize = 10;
-/// Open commitments listed before the rest are left to their meetings.
-const MAX_OPEN_PROMISES: usize = 8;
 
 #[allow(clippy::too_many_arguments)]
 fn list_view(
@@ -131,8 +125,6 @@ fn list_view(
         plan,
         preparable,
         people,
-        open,
-        trend,
         answer,
         feedback,
     } = extras;
@@ -158,7 +150,7 @@ fn list_view(
                             |(index, person)| {
                                 let name = person.name.clone();
                                 let input = people_input.clone();
-                                let mut label = format!(
+                                let label = format!(
                                     "{} \u{00b7} {}",
                                     person.name,
                                     if person.meetings == 1 {
@@ -167,9 +159,6 @@ fn list_view(
                                         format!("{} meetings", person.meetings)
                                     }
                                 );
-                                if person.open > 0 {
-                                    label.push_str(&format!(" \u{00b7} {} open", person.open));
-                                }
                                 action_button(("meetings-person", index))
                                     .debug_selector(move || format!("meetings-person-{index}"))
                                     .small()
@@ -190,57 +179,6 @@ fn list_view(
                     ),
                 )
         });
-    let more_open = open.len().saturating_sub(MAX_OPEN_PROMISES);
-    let open_rows = (!open.is_empty()).then(|| {
-        v_flex()
-            .debug_selector(|| "meetings-open-promises".to_owned())
-            .w_full()
-            .gap_1()
-            .child(section("YOU STILL OWE"))
-            .children(open.into_iter().take(MAX_OPEN_PROMISES).map(|promise| {
-                let done = WorkspaceAction::SetMeetingPromise {
-                    id: promise.meeting_id.clone(),
-                    index: promise.index,
-                    done: true,
-                };
-                let selector = done.selector();
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_3()
-                    .py_1()
-                    .child(
-                        action_button(SharedString::from(selector.clone()))
-                            .debug_selector(move || selector)
-                            .small()
-                            .label("Done")
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.emit_workspace_action(done.clone(), cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .child(gpui::div().text_sm().child(promise.text))
-                            .child(
-                                gpui::div()
-                                    .text_xs()
-                                    .text_color(gpui_color(theme.text_muted))
-                                    .child(promise.meeting),
-                            ),
-                    )
-            }))
-            .when(more_open > 0, |column| {
-                column.child(
-                    gpui::div()
-                        .text_xs()
-                        .text_color(gpui_color(theme.text_muted))
-                        .child(format!("And {more_open} more, in their meetings.")),
-                )
-            })
-    });
     let answer_card = answer.map(|answer| {
         let style = TextViewStyle {
             is_dark: true,
@@ -402,18 +340,7 @@ fn list_view(
         })
         .when_some(answer_card, |page, card| page.child(card))
         .when(!searching, |page| {
-            page.when_some(open_rows, |page, rows| page.child(rows))
-                .when_some(people_row, |page, row| page.child(row))
-                .when_some(trend, |page, trend| {
-                    page.child(
-                        gpui::div()
-                            .debug_selector(|| "meetings-talk-trend".to_owned())
-                            .pt_1()
-                            .text_xs()
-                            .text_color(gpui_color(theme.text_muted))
-                            .child(trend),
-                    )
-                })
+            page.when_some(people_row, |page, row| page.child(row))
         })
         .when(no_matches, |page| {
             page.child(
@@ -589,8 +516,6 @@ fn detail_view(
         .as_deref()
         .map(|email| EmailDraft::from_follow_up(email, &detail.title));
     let export = detail.export_markdown();
-    let promises = detail.promises.clone();
-    let promise_id = detail.id.clone();
     let mut page = v_flex()
         .debug_selector(|| "meetings-detail".to_owned())
         .w_full()
@@ -762,64 +687,10 @@ fn detail_view(
                 .debug_selector(|| "meetings-summary".to_owned()),
         );
     }
-    if !promises.is_empty() {
-        page = page.child(
-            v_flex()
-                .debug_selector(|| "meetings-promises".to_owned())
-                .w_full()
-                .gap_1()
-                .child(section("YOUR COMMITMENTS"))
-                .children(
-                    promises
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (text, done))| {
-                            let toggle = WorkspaceAction::SetMeetingPromise {
-                                id: promise_id.clone(),
-                                index,
-                                done: !done,
-                            };
-                            let selector = toggle.selector();
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .gap_3()
-                                .py_1()
-                                .child(
-                                    action_button(SharedString::from(selector.clone()))
-                                        .debug_selector(move || selector)
-                                        .small()
-                                        .label(if done { "Undo" } else { "Done" })
-                                        .on_click(cx.listener(move |shell, _, _, cx| {
-                                            shell.emit_workspace_action(toggle.clone(), cx);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    gpui::div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .text_sm()
-                                        .when(done, |text| {
-                                            text.line_through()
-                                                .text_color(gpui_color(theme.text_muted))
-                                        })
-                                        .child(text),
-                                )
-                        }),
-                ),
-        );
-    }
     if !detail.my_notes.is_empty() {
         page = page.child(section("YOUR NOTES")).child(
             markdown("meetings-my-notes", detail.my_notes, window, cx)
                 .debug_selector(|| "meetings-my-notes".to_owned()),
-        );
-    }
-    if !detail.scorecard.is_empty() {
-        page = page.child(section("HOW YOU SPOKE")).child(
-            markdown("meetings-scorecard", detail.scorecard, window, cx)
-                .debug_selector(|| "meetings-scorecard".to_owned()),
         );
     }
     if let Some(email) = follow_up {

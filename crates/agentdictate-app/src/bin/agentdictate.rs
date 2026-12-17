@@ -237,9 +237,17 @@ fn run() -> anyhow::Result<()> {
     }
     // `--route meetings` opens the settings window on a page, as the tray's
     // Meeting notes item does; `--route copilot-settings` opens Settings on
-    // its Meeting Copilot tab, as the copilot's link does.
+    // its Meeting Copilot tab, as the copilot's link does; and `--route
+    // meetings --meeting <notes file>` opens one meeting, as the copilot does
+    // when a meeting ends.
     let mut route = Route::Overview;
+    let mut meeting = None;
     let args = match args.as_slice() {
+        [flag, slug, meeting_flag, id] if flag == "--route" && meeting_flag == "--meeting" => {
+            route = slug.parse().map_err(anyhow::Error::msg)?;
+            meeting = Some(id.clone());
+            Vec::new()
+        }
         [flag, slug] if flag == "--route" && slug == "copilot-settings" => {
             route = Route::Settings;
             agentdictate_ui::open_settings_on_copilot();
@@ -322,6 +330,13 @@ fn run() -> anyhow::Result<()> {
             .with_meetings_dir(paths.meetings_dir())
             .with_copilot(paths.clone()),
     );
+    if let Some(id) = meeting
+        && let Err(error) =
+            workspace_client.perform(agentdictate_ui::WorkspaceAction::OpenMeeting { id })
+    {
+        // The list still shows it, newest first.
+        tracing::warn!(%error, "the finished meeting could not be opened");
+    }
     let mut workspace_model = workspace_client.view_model()?;
     let workspace_updates = match workspace_client
         .watch_with_catalog(&paths.database_file, paths.model_catalog_cache_file())

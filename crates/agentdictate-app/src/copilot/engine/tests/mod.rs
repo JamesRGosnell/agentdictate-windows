@@ -52,11 +52,45 @@ impl Platform for FakePlatform {
     fn open(&self, target: &str) {
         OPENED.with(|opened| opened.borrow_mut().push(target.to_owned()));
     }
+    fn open_meeting(&self, notes_file: &str) -> bool {
+        MEETINGS_PAGE.with(|page| {
+            page.borrow_mut()
+                .as_mut()
+                .map(|opened| opened.push(notes_file.to_owned()))
+                .is_some()
+        })
+    }
 }
 
 thread_local! {
     /// What the engine opened on this test's thread.
     static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The meetings opened on the Meetings page on this test's thread;
+    /// `None` while that page cannot be opened, as on most test platforms.
+    static MEETINGS_PAGE: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Handles engine messages until the hint asked for has been read.
+fn read_hint(engine: &mut Engine, incoming: &Receiver<EngineMsg>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.hints_in_flight > 0 && Instant::now() < deadline {
+        if let Ok(message) = incoming.recv_timeout(Duration::from_millis(50)) {
+            engine.handle(message);
+        }
+    }
+}
+
+fn hints_shown(events: &Arc<Mutex<Vec<CopilotEvent>>>) -> Vec<agentdictate_core::CopilotHint> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            CopilotEvent::Hint(hint) => Some(hint.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 struct ScriptedProvider {
@@ -114,6 +148,30 @@ impl AnswerProvider for ScriptedProvider {
         } else if request.system == call_view_system_prompt() {
             sink(StreamEvent::Text(
                 r#"{"call":true,"speaking":"Sam Lee","participants":["Sam Lee","Joey Tran"],"me":null}"#.into(),
+            ));
+        } else if request.user.ends_with(agentdictate_core::HINT_GUIDANCE) {
+            // The latest thing said decides the hint, as it would for a model.
+            let said = request
+                .user
+                .rsplit("<transcript>")
+                .next()
+                .and_then(|rest| rest.split("</transcript>").next())
+                .and_then(|transcript| transcript.trim().lines().last())
+                .unwrap_or_default()
+                .to_owned();
+            sink(StreamEvent::Text(
+                if said.contains("SLA") {
+                    "[term] SLA: the uptime they guarantee, with penalties"
+                } else if said.contains("build this ourselves")
+                    || said.contains("pricing structure")
+                {
+                    "[point] Ask what is driving build over buy\n[from: general]"
+                } else if said.contains("per seat") {
+                    "[fact] Growth plan is $49 per seat\n[from: mine]"
+                } else {
+                    "NONE"
+                }
+                .into(),
             ));
         } else if request.system == turn_judge_system_prompt() {
             // Tag questions in these fixtures are rhetorical.
@@ -183,6 +241,7 @@ fn drain(engine: &mut Engine, incoming: &Receiver<EngineMsg>) {
                 if engine.active_answer.is_none()
                     && engine.background.is_empty()
                     && !engine.insights_in_flight
+                    && engine.hints_in_flight == 0
                     && !engine.tracker.is_reading()
                     && engine.pending_turn.is_none() =>
             {

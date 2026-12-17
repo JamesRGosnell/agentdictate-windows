@@ -1260,7 +1260,7 @@ fn an_opened_meeting_copies_its_follow_up_and_returns_to_the_list(cx: &mut TestA
 }
 
 #[gpui::test]
-fn the_meetings_list_shows_people_what_is_owed_and_answers_questions(cx: &mut TestAppContext) {
+fn the_meetings_list_shows_people_and_answers_questions_but_no_task_list(cx: &mut TestAppContext) {
     let mut answered = meetings_model(false).workspace;
     answered.meetings.answer = Some(agentdictate_ui::MeetingsAnswer {
         question: "What did Sam agree to?".to_owned(),
@@ -1308,29 +1308,23 @@ fn the_meetings_list_shows_people_what_is_owed_and_answers_questions(cx: &mut Te
     visual.run_until_parked();
     let mut harness = Harness { shell, cx: visual };
     assert!(harness.has("meetings-people"));
-    assert!(harness.has("meetings-open-promises"));
+    // What is owed is followed up where the meeting is sent on to, not here.
+    assert!(!harness.has("meetings-open-promises"));
+    assert!(!harness.has("meetings-talk-trend"));
     assert!(!harness.has("meetings-answer"));
-    harness.click("meetings-promise-2026-10-13 0900 Pilot planning.md-0");
     harness.type_text("meetings-search-input", "What did Sam agree to?");
     harness.click("meetings-ask");
     assert_eq!(
         actions.lock().unwrap().as_slice(),
-        [
-            WorkspaceAction::SetMeetingPromise {
-                id: "2026-10-13 0900 Pilot planning.md".to_owned(),
-                index: 0,
-                done: true,
-            },
-            WorkspaceAction::AskMeetings {
-                question: "What did Sam agree to?".to_owned(),
-            },
-        ]
+        [WorkspaceAction::AskMeetings {
+            question: "What did Sam agree to?".to_owned(),
+        }]
     );
     assert!(harness.has("meetings-answer"));
 }
 
 #[gpui::test]
-fn an_opened_meeting_shows_commitments_notes_and_how_you_spoke(cx: &mut TestAppContext) {
+fn an_opened_meeting_shows_its_notes_without_a_task_list_or_scorecard(cx: &mut TestAppContext) {
     let opened = meetings_model(true).workspace;
     let actions = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&actions);
@@ -1343,26 +1337,19 @@ fn an_opened_meeting_shows_commitments_notes_and_how_you_spoke(cx: &mut TestAppC
             Ok(opened.clone())
         }),
     );
-    assert!(harness.has("meetings-promises"));
+    assert!(!harness.has("meetings-promises"));
     assert!(harness.has("meetings-my-notes"));
-    assert!(harness.has("meetings-scorecard"));
+    assert!(!harness.has("meetings-scorecard"));
     harness.click("meetings-copy-notes");
     let copied = harness
         .cx
         .read_from_clipboard()
         .and_then(|item| item.text())
         .unwrap_or_default();
+    // What was promised still travels with the notes.
     assert!(copied.contains("- [ ] Send the agreement"));
     assert!(!copied.contains("Can we start small?"), "no transcript");
-    harness.click("meetings-promise-2026-10-13 0900 Pilot planning.md-0");
-    assert_eq!(
-        actions.lock().unwrap().as_slice(),
-        [WorkspaceAction::SetMeetingPromise {
-            id: "2026-10-13 0900 Pilot planning.md".to_owned(),
-            index: 0,
-            done: true,
-        }]
-    );
+    assert!(actions.lock().unwrap().is_empty());
 }
 
 /// Two saved meetings, the second from a budget review.

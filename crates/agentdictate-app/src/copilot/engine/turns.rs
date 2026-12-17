@@ -146,7 +146,7 @@ impl Engine {
         if !text.ends_with('?') || !turn_likely_question(text) {
             return;
         }
-        self.consider_ghost_turn(text);
+        self.consider_hint(text);
         if !self.may_consider_turn(text) {
             return;
         }
@@ -165,7 +165,7 @@ impl Engine {
     /// complete, without waiting for the engine's own pause to end it.
     pub(super) fn consider_ended_turn(&mut self, text: &str) {
         let text = text.trim();
-        self.consider_ghost_turn(text);
+        self.consider_hint(text);
         if !self.may_consider_turn(text) {
             return;
         }

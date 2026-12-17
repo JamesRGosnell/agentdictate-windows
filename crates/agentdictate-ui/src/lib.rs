@@ -30,9 +30,10 @@ mod workspace;
 #[doc(hidden)]
 pub use assets::AgentDictateAssets;
 pub use copilot::{
-    AnswerCardModel, COPILOT_BAR_HEIGHT, COPILOT_PANEL_GAP, COPILOT_PANEL_HEIGHT,
-    COPILOT_SETTINGS_LINK, COPILOT_TOP_MARGIN, COPILOT_WIDTH, CopilotEffect, CopilotOpens,
-    CopilotShape, CopilotViewModel, CopilotWindowHost, LEVEL_HISTORY, source_host,
+    AnswerCardModel, COPILOT_BAR_HEIGHT, COPILOT_LIVE_HEIGHT, COPILOT_PANEL_GAP,
+    COPILOT_PANEL_HEIGHT, COPILOT_PANEL_WIDTH, COPILOT_SETTINGS_LINK, COPILOT_TOP_MARGIN,
+    COPILOT_WIDTH, CopilotEffect, CopilotOpens, CopilotShape, CopilotViewModel, CopilotWindowHost,
+    LEVEL_HISTORY, source_host,
 };
 #[cfg(feature = "desktop")]
 pub use desktop::{

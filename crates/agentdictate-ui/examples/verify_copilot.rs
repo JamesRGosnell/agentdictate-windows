@@ -317,7 +317,10 @@ fn main() {
             });
         return;
     }
-    let collapsed = state == "collapsed";
+    let collapsed = matches!(
+        state.as_str(),
+        "collapsed" | "hint" | "hintfact" | "hintpoint" | "hintalert"
+    );
     let height = COPILOT_TOP_MARGIN
         + COPILOT_BAR_HEIGHT
         + if collapsed {
@@ -396,6 +399,68 @@ fn main() {
                                 window,
                                 cx,
                             ),
+                            // One short line on the bar, shown by itself.
+                            "hint" | "hintfact" | "hintpoint" | "hintalert" => {
+                                use agentdictate_core::{
+                                    AlertKind, CopilotAlert, CopilotHint, Grounding, HintKind,
+                                };
+                                view.set_panel_open(false, cx);
+                                let event = match state.as_str() {
+                                    "hint" => CopilotEvent::Hint(CopilotHint {
+                                        kind: HintKind::Term,
+                                        label: "SOC 2 Type II".into(),
+                                        text: "an audit of your controls over several months".into(),
+                                        grounding: None,
+                                    }),
+                                    "hintfact" => CopilotEvent::Hint(CopilotHint {
+                                        kind: HintKind::Fact,
+                                        label: String::new(),
+                                        text: "Annual plan is $18 a seat from 150 seats".into(),
+                                        grounding: Some(Grounding::Mine),
+                                    }),
+                                    "hintpoint" => CopilotEvent::Hint(CopilotHint {
+                                        kind: HintKind::Point,
+                                        label: String::new(),
+                                        text: "Volume tier applies; offer the 25-seat pilot".into(),
+                                        grounding: Some(Grounding::General),
+                                    }),
+                                    _ => CopilotEvent::Alert(CopilotAlert {
+                                        kind: AlertKind::Mention,
+                                        text: "James, can you speak to the renewal numbers?".into(),
+                                        context: String::new(),
+                                    }),
+                                };
+                                view.apply(event, window, cx);
+                            }
+                            // A typed question, answered to be read.
+                            "typed" => {
+                                let events = [
+                                    CopilotEvent::AnswerStarted {
+                                        id: 9,
+                                        title: "what's an SLA".into(),
+                                        used_screen: false,
+                                        model: "claude-sonnet-5-5".into(),
+                                        automatic: false,
+                                        spoken: false,
+                                    },
+                                    CopilotEvent::InstantDelta {
+                                        id: 9,
+                                        text: "A **service level agreement**: the uptime and response times a vendor commits to, usually with credits if they miss.\n[from: general]".into(),
+                                    },
+                                    CopilotEvent::InstantFinished { id: 9 },
+                                    CopilotEvent::AnswerDelta {
+                                        id: 9,
+                                        text: "- Ask what uptime they commit to, such as **99.9%**\n- Ask what you get back if they miss it".into(),
+                                    },
+                                    CopilotEvent::AnswerStatus {
+                                        id: 9,
+                                        status: AnswerStatus::Done,
+                                    },
+                                ];
+                                for event in events {
+                                    view.apply(event, window, cx);
+                                }
+                            }
                             "settings" => view.show_settings(window, cx),
                             "transcript" => view.show_transcript(cx),
                             "naming" => {
