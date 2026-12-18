@@ -15,6 +15,10 @@ mod tests;
 mod turns;
 mod wrap_up;
 
+#[cfg(windows)]
+pub(in crate::copilot) use answers::{
+    HINT_GAP, HINT_TRANSCRIPT_CHARS, hint_candidate, hint_request,
+};
 pub(crate) use session::Engine;
 
 use std::path::PathBuf;

@@ -1170,6 +1170,25 @@ fn the_end_of_the_meeting_takes_an_alert_off_the_bar(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn an_alert_keeps_the_bar_when_a_hint_arrives(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    harness.send(CopilotEvent::Alert(CopilotAlert {
+        kind: AlertKind::Mention,
+        text: "James, what do you think?".into(),
+        context: String::new(),
+    }));
+    harness.send(hint(HintKind::Term, "SLA", "the uptime they guarantee"));
+    assert_eq!(
+        harness.hinted().map(|hint| hint.kind),
+        Some(HintKind::Alert)
+    );
+    // Once the alert is put away, hints show again.
+    harness.click("copilot-hint-dismiss");
+    harness.send(hint(HintKind::Term, "SLA", "the uptime they guarantee"));
+    assert_eq!(harness.hinted().map(|hint| hint.kind), Some(HintKind::Term));
+}
+
+#[gpui::test]
 fn hearing_your_name_raises_an_alert_you_can_answer_from(cx: &mut TestAppContext) {
     let mut harness = Harness::open(cx);
     harness.send(CopilotEvent::Alert(CopilotAlert {

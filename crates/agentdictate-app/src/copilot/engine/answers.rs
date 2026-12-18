@@ -9,8 +9,8 @@ use agentdictate_core::{
     CopilotSettings, Grounding, HintKind, INSTANT_GUIDANCE, QuickAction, READ_INSTANT_GUIDANCE,
     RewriteEngine, RewriteStyle, Speaker, WrittenChoice, answer_system_prompt, answer_user_prompt,
     call_state_context, combined_answer, detected_question_instruction, hint_instruction,
-    only_listening, parse_hint, plan_context, point_instruction, render_transcript,
-    researched_guidance, rewrite_instruction, split_grounding, turn_candidate,
+    hint_repeats, hint_system_prompt, only_listening, parse_hint, plan_context, point_instruction,
+    render_transcript, researched_guidance, rewrite_instruction, split_grounding, turn_candidate,
     turn_likely_question, typed_question_instruction, written_answer_instruction, written_choice,
 };
 
@@ -46,10 +46,10 @@ const GHOST_MIN_WORDS: usize = 6;
 
 /// How much of the conversation a hint reads: what was just said matters,
 /// and a short request comes back sooner.
-const HINT_TRANSCRIPT_CHARS: usize = 6_000;
+pub(in crate::copilot) const HINT_TRANSCRIPT_CHARS: usize = 6_000;
 
-/// Hints shown closer together than this would flicker on the bar.
-const HINT_GAP: Duration = Duration::from_secs(4);
+/// A hint gets most of its time on the bar before another may replace it.
+pub(in crate::copilot) const HINT_GAP: Duration = Duration::from_secs(8);
 
 /// How many shown hints the model is reminded of.
 const HINTS_REMEMBERED: usize = 40;
@@ -102,6 +102,34 @@ fn wait_for_reveal(reveal: &Receiver<bool>, cancel: &AtomicBool, deadline: Insta
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+/// The request that asks the instant model for a hint, without its user
+/// turn, and the settings to send it with. A session and the `--hints`
+/// check ask the same way.
+pub(in crate::copilot) fn hint_request(
+    settings: &CopilotSettings,
+    primer: &str,
+    session_key: &str,
+) -> (CopilotSettings, AnswerRequest) {
+    let mut fast = settings.clone();
+    fast.set_answer_model(settings.fast_model());
+    let request = AnswerRequest {
+        system: hint_system_prompt(settings, primer),
+        user: String::new(),
+        image_jpeg: None,
+        model: fast.answer_model(),
+        effort: CopilotEffort::None,
+        web_search: false,
+        max_output_tokens: 80,
+        cache_key: format!("{session_key}-hint"),
+    };
+    (fast, request)
+}
+
+/// Whether a line from the other side is worth asking for a hint about.
+pub(in crate::copilot) fn hint_candidate(text: &str) -> bool {
+    turn_candidate(text) || text.split_whitespace().count() >= GHOST_MIN_WORDS
 }
 
 pub(super) struct ActiveAnswer {
@@ -365,7 +393,7 @@ impl Engine {
                 self.settings.provider,
                 CopilotProvider::AnthropicApi | CopilotProvider::OpenaiApi
             )
-            || !(turn_candidate(text) || text.split_whitespace().count() >= GHOST_MIN_WORDS)
+            || !hint_candidate(text)
         {
             return;
         }
@@ -405,20 +433,9 @@ impl Engine {
             question: text.to_owned(),
             automatic: true,
         });
-        let mut settings = self.settings.clone();
-        settings.set_answer_model(self.settings.fast_model());
         let instruction = hint_instruction(&self.hints_shown, listening);
-        let mut request = AnswerRequest {
-            // The instant lane's own prefix, so its cached copy is reused.
-            system: answer_system_prompt(&self.settings, self.knowledge.primer()),
-            user: String::new(),
-            image_jpeg: None,
-            model: settings.answer_model(),
-            effort: CopilotEffort::None,
-            web_search: false,
-            max_output_tokens: 80,
-            cache_key: format!("{}-instant", self.session_key),
-        };
+        let (settings, mut request) =
+            hint_request(&self.settings, self.knowledge.primer(), &self.session_key);
         if self.settings.provider == CopilotProvider::AnthropicApi {
             self.last_cache_touch = Some(Instant::now());
         }
@@ -439,9 +456,14 @@ impl Engine {
                 // is where a fact worth a glance most often comes from. A
                 // brain that cannot be read costs the hint only that: the
                 // answer the user asks for is where its failure is reported.
-                let knowledge = match (brain_settings.brain_source != BrainSource::None)
+                // Only a brain that answers in milliseconds is read for every
+                // line; one reached through a command line would make the
+                // hint late and start a process per line.
+                let knowledge = match (brain_settings.brain_source == BrainSource::PersonalHq)
                     .then(|| brain(&brain_settings, &question))
                 {
+                    // Pages it found, not a note that it found none.
+                    Some(Ok(context)) if !context.contains("<source ") => knowledge,
                     Some(Ok(context)) => format!("{context}\n{knowledge}"),
                     Some(Err(error)) => {
                         tracing::warn!(%error, "the brain could not be read for a hint");
@@ -499,10 +521,12 @@ impl Engine {
         let key = hint.key();
         if seq != self.hint_seq
             || self.ending
-            || self.hints_shown.contains(&key)
+            || hint_repeats(&self.hints_shown, &hint)
             || (only_listening && hint.kind != HintKind::Term)
-            // The user has answered: the point to make has been made.
-            || (self.hint_answered && hint.kind == HintKind::Point)
+            // The user has answered, or is answering: a point would only
+            // pull their eyes off what they are saying. One shows when
+            // they have not started, which is when they need it.
+            || ((self.hint_answered || self.me_speaking) && hint.kind == HintKind::Point)
             || self
                 .last_hint_at
                 .is_some_and(|at| at.elapsed() < HINT_GAP)
@@ -516,6 +540,16 @@ impl Engine {
         self.last_hint_at = Some(Instant::now());
         tracing::info!(kind = ?hint.kind, "copilot hint shown");
         let point = (hint.kind == HintKind::Point).then(|| hint.text.clone());
+        // Hints go into the notes with the answers, so what the bar showed
+        // can be checked after the call.
+        let id = self.next_answer;
+        self.next_answer += 1;
+        let title = match (hint.kind, hint.label.is_empty()) {
+            (HintKind::Term, false) => format!("Hint: {}", hint.label),
+            (HintKind::Fact, _) => "Hint: a fact".to_owned(),
+            _ => "Hint: the point to make".to_owned(),
+        };
+        self.keep_answer(id, title, hint.text.clone());
         (self.ui)(CopilotEvent::Hint(hint));
         self.hint_point = point.map(|point| (point, Instant::now()));
         if self.hint_point.is_some() {

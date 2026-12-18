@@ -828,7 +828,10 @@ fn unrevealed_ghost_pre_draft_never_shows_runs_no_research_and_stays_out_of_note
             .iter()
             .any(|event| matches!(event, CopilotEvent::AnswerStarted { .. }))
     );
-    assert!(engine.answers.is_empty());
+    // The notes keep what the bar showed, and nothing of the unseen line.
+    assert_eq!(engine.answers.len(), 1);
+    assert_eq!(engine.answers[0].1, "Hint: the point to make");
+    assert_eq!(engine.answers[0].2, "Ask what is driving build over buy");
 }
 
 #[test]
@@ -935,7 +938,11 @@ fn a_term_they_use_is_explained_once_on_the_bar_and_drafts_nothing() {
     assert_eq!(hints_shown(&events).len(), 1);
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    assert!(requests[1].user.contains("never to be repeated: sla."));
+    assert!(
+        requests[1]
+            .user
+            .contains("never to be repeated or reworded: sla.")
+    );
 }
 
 #[test]
@@ -1055,7 +1062,7 @@ fn a_fact_from_the_brain_reaches_the_bar_and_a_brain_that_fails_costs_only_that(
     });
     engine.services.brain = Arc::new(|_, query| {
         assert_eq!(query, "And what do you charge per seat?");
-        Ok("[HQ: Pricing, revision 4]\nGrowth plan: $49 per seat.".into())
+        Ok("<source title=\"Pricing\" revision=4>\nGrowth plan: $49 per seat.\n</source>".into())
     });
     engine.handle_transcribed(
         Speaker::Them,
@@ -1072,7 +1079,7 @@ fn a_fact_from_the_brain_reaches_the_bar_and_a_brain_that_fails_costs_only_that(
     assert!(
         requests.lock().unwrap()[0]
             .user
-            .contains("[HQ: Pricing, revision 4]")
+            .contains("<source title=\"Pricing\" revision=4>")
     );
     // A fact is not a point: no line is drafted behind it.
     assert!(engine.ghost.is_none());
@@ -1095,4 +1102,64 @@ fn a_fact_from_the_brain_reaches_the_bar_and_a_brain_that_fails_costs_only_that(
             .iter()
             .any(|event| matches!(event, CopilotEvent::Notice(_)))
     );
+}
+
+#[test]
+fn a_point_waits_for_a_pause_and_a_brain_with_no_pages_adds_nothing() {
+    let (mut engine, incoming, events, requests, _directory) = harness(CopilotSettings {
+        provider: CopilotProvider::AnthropicApi,
+        brain_source: BrainSource::PersonalHq,
+        auto_answer: false,
+        live_insights: false,
+        ..CopilotSettings::default()
+    });
+    engine.services.brain = Arc::new(|_, _| {
+        Ok("Selected brain: Personal HQ.\nNo matching pages were returned.".into())
+    });
+    engine.handle_transcribed(
+        Speaker::Them,
+        0,
+        2_000,
+        Ok("What does your pricing structure look like?".into()),
+    );
+    // The user starts answering before the point comes back: it would only
+    // pull their eyes off what they are saying.
+    engine.me_speaking = true;
+    read_hint(&mut engine, &incoming);
+    assert!(hints_shown(&events).is_empty());
+    assert!(engine.ghost.is_none());
+    assert!(engine.answers.is_empty());
+    assert!(!requests.lock().unwrap()[0].user.contains("Selected brain"));
+
+    // What a term means still shows while they speak, once, in any wording.
+    engine.handle_transcribed(
+        Speaker::Them,
+        30_000,
+        32_000,
+        Ok("Our SLA covers ninety-nine point nine percent uptime.".into()),
+    );
+    read_hint(&mut engine, &incoming);
+    assert_eq!(hints_shown(&events).len(), 1);
+    assert_eq!(engine.answers[0].1, "Hint: SLA");
+}
+
+#[test]
+fn only_a_brain_that_answers_at_once_is_read_for_every_line() {
+    let (mut engine, incoming, events, _requests, _directory) = harness(CopilotSettings {
+        provider: CopilotProvider::AnthropicApi,
+        // Reached through a command line: too slow to read for each line.
+        brain_source: BrainSource::Leadlord,
+        auto_answer: false,
+        live_insights: false,
+        ..CopilotSettings::default()
+    });
+    engine.services.brain = Arc::new(|_, _| panic!("a slow brain is not read for a hint"));
+    engine.handle_transcribed(
+        Speaker::Them,
+        0,
+        2_000,
+        Ok("Our SLA covers ninety-nine point nine percent uptime.".into()),
+    );
+    read_hint(&mut engine, &incoming);
+    assert_eq!(hints_shown(&events).len(), 1);
 }

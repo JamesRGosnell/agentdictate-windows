@@ -165,7 +165,7 @@ impl AnswerProvider for ScriptedProvider {
                 } else if said.contains("build this ourselves")
                     || said.contains("pricing structure")
                 {
-                    "[point] Ask what is driving build over buy\n[from: general]"
+                    "[point] Ask what is driving build over buy\n[from: mine]"
                 } else if said.contains("per seat") {
                     "[fact] Growth plan is $49 per seat\n[from: mine]"
                 } else {

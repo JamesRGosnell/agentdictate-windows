@@ -198,6 +198,32 @@ fn run() -> anyhow::Result<()> {
                 anyhow::ensure!(failures == 0, "the meeting window could not be read");
                 Ok(())
             }
+            Some("--hints") => {
+                let value = |name: &str| args.iter().find_map(|arg| arg.strip_prefix(name));
+                let call = args[2..]
+                    .iter()
+                    .find(|arg| !arg.starts_with("--"))
+                    .map(std::path::Path::new)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "usage: agentdictate copilot --hints <meeting.md | call.txt> [--model=<id>] [--limit=<n>] [--no-brain]"
+                        )
+                    })?;
+                let limit = value("--limit=")
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(|_| anyhow::anyhow!("--limit takes a number of lines"))?;
+                let unreadable = agentdictate_app::run_copilot_hints(
+                    call,
+                    value("--model="),
+                    limit,
+                    !args.iter().any(|arg| arg == "--no-brain"),
+                )?;
+                if unreadable > 0 {
+                    anyhow::bail!("{unreadable} replies were neither a hint nor NONE");
+                }
+                Ok(())
+            }
             Some("--plan") => {
                 // A subscription in place of the saved engine, to try this
                 // without spending an API key.

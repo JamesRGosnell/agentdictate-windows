@@ -20,6 +20,8 @@ mod check;
 mod drill;
 mod engine;
 mod follow_up;
+#[cfg(windows)]
+mod hint_check;
 mod journal;
 mod knowledge;
 mod leadlord;
@@ -478,6 +480,19 @@ pub fn run_copilot_plan(
     subscription: Option<&str>,
 ) -> anyhow::Result<usize> {
     plan_check::run(prep, call, subscription)
+}
+
+/// Replays a conversation's text through the live instant model and prints
+/// the hints the bar would have shown. Returns the number of replies that
+/// were neither a hint nor nothing.
+#[cfg(windows)]
+pub fn run_copilot_hints(
+    call: &std::path::Path,
+    model: Option<&str>,
+    limit: Option<usize>,
+    use_brain: bool,
+) -> anyhow::Result<usize> {
+    hint_check::run(call, model, limit, use_brain)
 }
 
 /// Rewrites a scripted line in every style with the live instant model.

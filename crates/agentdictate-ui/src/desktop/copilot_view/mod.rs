@@ -297,6 +297,18 @@ impl CopilotWindow {
                 cx.notify();
                 return;
             }
+            // An alert on the bar matters more than what a term means: it
+            // keeps the bar until it has had its time.
+            CopilotEvent::Hint(_)
+                if self.hint_shown.is_some()
+                    && self
+                        .model
+                        .hint
+                        .as_ref()
+                        .is_some_and(|hint| hint.kind == HintKind::Alert) =>
+            {
+                return;
+            }
             event => event,
         };
         let planned = match &event {

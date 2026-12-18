@@ -129,18 +129,37 @@ does not reach other apps, including chat apps that use it to send.
 - **Hints, on the bar.** Without a keypress, the bar shows one short line when
   a glance would help, and nothing when it would not: what a term the other
   side just used means in this conversation (**SLA**, **SOC 2 Type II**), a
-  fact from your documents, your brain, or the call that you need right now,
-  or the point to make when they ask you something or push back. A fast model
-  decides this in context from your profile, your knowledge, and what you
-  have said yourself; there is no list of terms, and most lines get no hint.
-  A hint is a note to yourself, never a sentence to read out. A small mark
-  says whether a fact or point rests on your own material or on general
-  knowledge. Each hint leaves after about nine seconds, or with **✕**, and
-  nothing is shown twice in a meeting. Press <kbd>Ctrl</kbd> + <kbd>Enter</kbd>
-  on a fact or a point for the full line to say, which makes that point and
-  is already drafted. Hints never cover a line you are saying or a panel you
-  are reading. They need the **Claude API** or **OpenAI API** engine, and
-  **Hints on the bar**, under Advanced, Answers, turns them off.
+  fact from your documents that answers what they just asked, or the point to
+  make when they ask you something or push back. The instant model decides
+  this in context from your profile, your knowledge, and what you have said
+  yourself; there is no list of terms, and most lines get no hint.
+  - A hint is a note to yourself, never a sentence to read out.
+  - A fact or a point is shown only when it rests on your own documents,
+    your profile, or what was said in the call. What the model would say from
+    general knowledge is left out, so every word on the bar is one you can
+    stand behind. What a term means is the one thing general knowledge is
+    used for.
+  - A point is for when you have not started answering. One that arrives
+    while you are already speaking is not shown.
+  - Each hint leaves after about nine seconds, or with **✕**. Nothing is
+    shown twice in a meeting, in the same words or in others, and a new hint
+    waits eight seconds after the last.
+  - Press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> on a fact or a point for the
+    full line to say, which makes that point and is already drafted.
+  - Hints never cover a line you are saying or a panel you are reading, and
+    an alert keeps the bar until it has had its time.
+  - Every hint shown is saved with the notes, under the copilot's answers,
+    so you can check afterwards what the bar told you.
+  - They need the **Claude API** or **OpenAI API** engine. **Hints on the
+    bar**, under Advanced, Answers, turns them off.
+
+  `agentdictate copilot --hints <meeting.md | call.txt>` replays a saved
+  meeting's notes, or a script of `Me:` and `Them:` lines, through the live
+  instant model and prints each hint under the line that raised it, with how
+  long the model took. `--limit=<n>` stops after that many lines,
+  `--model=<id>` tries another model, and `--no-brain` leaves the brain
+  unread. It is the way to see what the bar would have shown before trusting
+  it in a call, and it costs a model request per line.
 - **The panel opens when you ask for it.** The chevron, the settings button,
   a typed question, a quick action, **Catch me up**, and a second
   <kbd>Ctrl</kbd> + <kbd>Enter</kbd> open it. Nothing the copilot notices
@@ -312,10 +331,15 @@ Choose **Company knowledge** in Settings, under Meeting Copilot, Advanced,
 Connections: **Personal HQ**, **Leadlord**, or **None**.
 With a brain selected, each answer reads up to two relevant live pages, retaining
 their source and revision. Both the instant and researched answers receive those
-excerpts, alongside your own documents. So does each hint: what the brain
-holds about what was just said is where a fact on the bar most often comes
-from. A brain that cannot be read costs a hint only that; the failure is
-reported when you ask for an answer. The separate **Remember past
+excerpts, alongside your own documents. Hints read the brain only when it is
+**Personal HQ**, which answers in milliseconds on this PC: a brain reached
+through a command line, such as Leadlord's, would make each hint late and
+start a process for every line said. A brain that cannot be read costs a hint
+only that; the failure is reported when you ask for an answer.
+
+Personal HQ's search matches every word it is given and fails on a long
+sentence, so a spoken line is cut down to its few key words, names and
+numbers first, before it is searched for. The separate **Remember past
 meetings** preference still controls retrieval from earlier meetings. A failed
 brain connection is reported and never treated as an empty brain.
 

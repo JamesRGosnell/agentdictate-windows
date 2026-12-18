@@ -344,7 +344,7 @@ impl KnowledgeConnector for PersonalHqConnector {
     }
 
     fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<KnowledgeHit>> {
-        let query = url_encoded(query);
+        let query = url_encoded(&search_terms(query));
         let search = self.read(&format!("api/v1/brain/search?q={query}&limit={limit}"))?;
         let items = search["items"].as_array().context("Brain search failed.")?;
         Ok(items
@@ -503,6 +503,44 @@ fn validate_origin(value: &str) -> anyhow::Result<reqwest::Url> {
     Ok(url)
 }
 
+/// The most words Personal HQ's search takes: it matches every word, and
+/// answers a longer query with an error.
+const HQ_QUERY_WORDS: usize = 8;
+/// How many words of a longer line are searched for.
+const HQ_KEY_WORDS: usize = 4;
+
+/// What to search Personal HQ for. A short query is sent as it is. A whole
+/// spoken line is cut down to the words most likely to name a page: names
+/// and numbers first, then the longest words, in the order they were said.
+fn search_terms(query: &str) -> String {
+    // Letters and digits only: punctuation inside a word, as in "0.1-0.2%"
+    // or "don't", is read by HQ's search as syntax.
+    let words: Vec<&str> = query
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.len() <= HQ_QUERY_WORDS {
+        return words.join(" ");
+    }
+    let mut ranked: Vec<(usize, &str)> = words.iter().copied().enumerate().collect();
+    ranked.sort_by_key(|(index, word)| {
+        // A capital on the first word says only that a sentence began, and
+        // "I" names nothing.
+        let named = word.chars().any(|ch| ch.is_ascii_digit())
+            || (*index > 0
+                && word.chars().count() > 2
+                && word.chars().next().is_some_and(char::is_uppercase));
+        std::cmp::Reverse((named, word.chars().count()))
+    });
+    ranked.truncate(HQ_KEY_WORDS);
+    ranked.sort_by_key(|(index, _)| *index);
+    ranked
+        .into_iter()
+        .map(|(_, word)| word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn url_encoded(value: &str) -> String {
     // Query and path components use the same conservative percent encoding.
     value
@@ -614,6 +652,22 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spoken_line_is_cut_down_to_its_key_words_for_personal_hq() {
+        assert_eq!(search_terms("  pricing  plan? "), "pricing plan");
+        assert_eq!(search_terms("don't pay 0.1-0.2%"), "don t pay 0 1 0 2");
+        assert_eq!(search_terms(""), "");
+        // Eight words pass as they are; a ninth made HQ answer with an error.
+        let eight = "one two three four five six seven eight";
+        assert_eq!(search_terms(eight), eight);
+        assert_eq!(
+            search_terms(
+                "So from what I understand is that you are looking more on an API integration with Neuron for 200 screens"
+            ),
+            "API integration Neuron 200"
+        );
+    }
     use serde_json::json;
 
     struct ClosureConnector<F> {
