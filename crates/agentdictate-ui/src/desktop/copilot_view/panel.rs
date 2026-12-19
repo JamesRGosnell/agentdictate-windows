@@ -3,11 +3,12 @@
 use std::rc::Rc;
 
 use agentdictate_core::{
-    AlertKind, CopilotAction, ListenState, PlannedState, QuickAction, Situation,
+    AlertKind, CopilotAction, HintKind, ListenState, PlannedState, QuickAction, Situation,
+    format_offset,
 };
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent, Window,
-    div, prelude::*, px, rems,
+    AnyElement, ClickEvent, Context, FontWeight, HighlightStyle, IntoElement, MouseButton,
+    MouseDownEvent, StyledText, Window, div, prelude::*, px, rems,
 };
 use gpui_component::{
     h_flex,
@@ -38,6 +39,9 @@ fn situation_label(situation: Situation, auto_answer: bool) -> Option<&'static s
         (Situation::Media, false) => Some("Video or podcast"),
     }
 }
+
+/// How many of the hints so far the panel lists.
+const HINTS_SHOWN: usize = 5;
 
 /// Whether an answer already covers the question insights detected. Insights
 /// reword the question to stand alone, so the texts rarely match exactly.
@@ -213,12 +217,17 @@ impl CopilotWindow {
                 .gap(px(6.))
                 .child(
                     h_flex()
-                        .gap(px(6.))
-                        .child(icon("message-question", 12., DIM))
-                        .child(section_label("Your questions"))
+                        .w_full()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .child(icon("message-question", 12., DIM))
+                                .child(section_label("Your questions")),
+                        )
                         .child(
                             div()
-                                .ml_auto()
+                                .flex_none()
                                 .text_size(px(11.))
                                 .text_color(color(DIM))
                                 .child(format!("{done} of {total} answered")),
@@ -314,6 +323,9 @@ impl CopilotWindow {
 
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tab = self.tab;
+        let settings_open = self.settings_open;
+        let ended = self.model.ending || self.model.notes_path.is_some();
+        let paused = self.model.listen == ListenState::Paused;
         let tab_button = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .debug_selector(move || id.to_owned())
@@ -356,7 +368,7 @@ impl CopilotWindow {
                         if self.model.notes_path.is_some() {
                             "Wrap-up"
                         } else {
-                            "Live insights"
+                            "Live"
                         },
                         tab == Tab::Live,
                     )
@@ -389,7 +401,7 @@ impl CopilotWindow {
             .child(title)
             .child(
                 h_flex()
-                    .gap(px(10.))
+                    .gap(px(4.))
                     .text_size(px(11.5))
                     .text_color(color(DIM))
                     .when_some(self.model.problem.clone(), |row, problem| {
@@ -418,6 +430,42 @@ impl CopilotWindow {
                                 .bg(color(0xffffff0d))
                                 .text_color(color(MUTED))
                                 .child(notice),
+                        )
+                    })
+                    // Pausing and settings live with what is read, not on
+                    // the bar: neither is for the middle of a sentence.
+                    .when(!ended && !settings_open, |row| {
+                        row.child(
+                            icon_button(
+                                "copilot-pause",
+                                if paused { "play" } else { "pause" },
+                                if paused { ACCENT } else { MUTED },
+                            )
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, _, _| {
+                                    this.act(CopilotAction::ToggleListening);
+                                },
+                            )),
+                        )
+                    })
+                    .when(!ended, |row| {
+                        row.child(
+                            icon_button(
+                                "copilot-settings",
+                                if settings_open { "x" } else { "sliders" },
+                                if settings_open { TEXT } else { MUTED },
+                            )
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, window, cx| {
+                                    this.settings_open = !this.settings_open;
+                                    if this.settings_open {
+                                        this.load_text_settings(window, cx);
+                                    } else {
+                                        this.stop_typing(true, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
                         )
                     }),
             )
@@ -451,6 +499,9 @@ impl CopilotWindow {
         }
         if let Some(plan) = self.render_plan(cx) {
             content = content.child(plan);
+        }
+        if let Some(hints) = self.render_hints() {
+            content = content.child(hints);
         }
         if let Some(brief) = self
             .model
@@ -605,7 +656,7 @@ impl CopilotWindow {
             && !has_insights
         {
             content = content.child(self.render_welcome(cx));
-        } else if self.model.answers.is_empty() && !has_insights {
+        } else if self.model.answers.is_empty() && !has_insights && self.model.hints.is_empty() {
             content = content.child(self.render_empty_state(cx));
         }
         if !earlier.is_empty() {
@@ -673,93 +724,210 @@ impl CopilotWindow {
             .child(content)
     }
 
-    /// A dismissible first-run hint that leaves room for the conversation.
-    fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        h_flex()
-            .debug_selector(|| "copilot-welcome".to_owned())
-            .w_full()
-            .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .py(px(6.))
-            .child(icon("sparkles", 14., ACCENT))
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(12.))
-                    .text_color(color(MUTED))
-                    .child("Meeting Copilot"),
-            )
-            .child(
-                icon_button("copilot-welcome-done", "x", MUTED).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.update_settings(|settings| settings.onboarded = true);
-                        cx.notify();
-                    },
-                )),
-            )
+    /// The hints the bar has shown, newest first, for one that was missed.
+    fn render_hints(&self) -> Option<impl IntoElement + use<>> {
+        if self.model.hints.is_empty() {
+            return None;
+        }
+        let rows = self
+            .model
+            .hints
+            .iter()
+            .rev()
+            .take(HINTS_SHOWN)
+            .map(|(at_ms, hint)| {
+                let glyph = match hint.kind {
+                    HintKind::Term => "book",
+                    HintKind::Fact => "file-text",
+                    HintKind::Point => "sparkles",
+                    HintKind::Alert => "alert",
+                };
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(div().mt(px(3.)).child(icon(glyph, 12., ACCENT)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .line_height(rems(1.4))
+                            .text_color(color(MUTED))
+                            .child(if hint.label.is_empty() {
+                                StyledText::new(hint.text.clone())
+                            } else {
+                                // The term stands out from what it means.
+                                let label = hint.label.len();
+                                StyledText::new(format!("{}  {}", hint.label, hint.text))
+                                    .with_highlights([(
+                                        0..label,
+                                        HighlightStyle {
+                                            color: Some(color(TEXT)),
+                                            font_weight: Some(FontWeight::SEMIBOLD),
+                                            ..HighlightStyle::default()
+                                        },
+                                    )])
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .mt(px(2.))
+                            .text_size(px(11.))
+                            .text_color(color(DIM))
+                            .child(format_offset(*at_ms)),
+                    )
+            })
+            .collect::<Vec<_>>();
+        Some(
+            v_flex()
+                .debug_selector(|| "copilot-hints".to_owned())
+                .w_full()
+                .gap(px(7.))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .child(icon("sparkles", 12., DIM))
+                        .child(section_label("Hints so far")),
+                )
+                .children(rows),
+        )
     }
 
+    /// What the copilot does, told once: the bar is small and says little,
+    /// so a first meeting needs to know what to expect of it.
+    fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let shortcuts = &self.model.shortcuts;
+        let row = |lead: AnyElement, text: &'static str| {
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap(px(10.))
+                .child(h_flex().w(px(54.)).h(px(18.)).flex_none().child(lead))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.5))
+                        .line_height(rems(1.4))
+                        .text_color(color(MUTED))
+                        .child(text),
+                )
+        };
+        v_flex()
+            .debug_selector(|| "copilot-welcome".to_owned())
+            .w_full()
+            .gap(px(10.))
+            .p(px(12.))
+            .rounded(px(12.))
+            .bg(color(GLASS_RAISED))
+            .border_1()
+            .border_color(color(HAIRLINE))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("It stays out of your way"),
+                    )
+                    .child(
+                        chip("copilot-welcome-done", true)
+                            .debug_selector(|| "copilot-welcome-done".to_owned())
+                            .h(px(24.))
+                            .child("Got it")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.update_settings(|settings| settings.onboarded = true);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(row(
+                icon("sparkles", 14., ACCENT).into_any_element(),
+                "When a glance would help, the bar shows one line: a term explained, a fact from your documents, or the point to make.",
+            ))
+            .when(!shortcuts.assist.is_empty(), |card| {
+                card.child(row(
+                    keycaps(&shortcuts.assist).into_any_element(),
+                    "Writes a line to say and follows your voice through it.",
+                ))
+            })
+            .when(!shortcuts.toggle.is_empty(), |card| {
+                card.child(row(
+                    keycaps(&shortcuts.toggle).into_any_element(),
+                    if self.model.settings.hide_from_screen_share {
+                        "Hides it. Nobody you share your screen with sees it either way."
+                    } else {
+                        "Hides it."
+                    },
+                ))
+            })
+    }
+
+    /// Nothing to read yet: one line on what is happening and how to get
+    /// something, so the panel stays as small as what it says.
     fn render_empty_state(&self, _cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let shortcut = shortcut_text(&self.model.shortcuts.assist);
-        let headline = match &self.model.listen {
-            ListenState::Listening => "Listening to your meeting",
-            ListenState::Starting => "Connecting to your audio",
-            ListenState::Paused => "Listening is paused",
-            ListenState::Unavailable(_) => "Audio is unavailable",
+        let (glyph, tint, headline) = match &self.model.listen {
+            ListenState::Listening => ("activity", ACCENT, "Listening to your meeting"),
+            ListenState::Starting => ("activity", MUTED, "Connecting to your audio"),
+            ListenState::Paused => ("pause", MUTED, "Listening is paused"),
+            ListenState::Unavailable(_) => ("mic", DANGER, "Audio is unavailable"),
+        };
+        let ask = if shortcut.is_empty() {
+            "Ask below for anything else.".to_owned()
+        } else {
+            format!("Press {shortcut} for a line to say, or ask below.")
         };
         let detail = match &self.model.listen {
             ListenState::Unavailable(message) => message.clone(),
-            _ if !self.model.settings.auto_answer => {
-                if shortcut.is_empty() {
-                    "Answers come only when you ask. Click Ask AI for help with what's on your screen and in the conversation."
-                        .to_owned()
-                } else {
-                    format!(
-                        "Answers come only when you ask. Press {shortcut} or Ask AI for help with what's on your screen and in the conversation."
-                    )
-                }
+            _ if self.model.settings.hints => {
+                format!("A hint shows on the bar when a glance would help. {ask}")
             }
-            _ => {
-                if shortcut.is_empty() {
-                    "Questions they ask are answered automatically. Click Ask AI anytime for help with what's on your screen and in the conversation."
-                        .to_owned()
-                } else {
-                    format!(
-                        "Questions they ask are answered automatically. Press {shortcut} anytime for help with what's on your screen and in the conversation."
-                    )
-                }
+            _ if self.model.settings.auto_answer => {
+                format!("Questions they ask are answered by themselves. {ask}")
             }
+            _ => ask,
         };
-        v_flex()
+        h_flex()
+            .debug_selector(|| "copilot-empty".to_owned())
             .w_full()
-            .items_center()
+            .items_start()
             .gap(px(10.))
-            .pt(px(56.))
-            .px(px(40.))
+            .px(px(4.))
+            .py(px(4.))
             .child(
                 div()
-                    .size(px(44.))
+                    .size(px(28.))
                     .flex()
+                    .flex_none()
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .bg(color(ACCENT_SOFT))
-                    .child(icon("sparkles", 20., ACCENT)),
+                    .bg(color(tint).opacity(0.14))
+                    .child(icon(glyph, 14., tint)),
             )
             .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(headline),
-            )
-            .child(
-                div()
-                    .max_w(px(460.))
-                    .text_center()
-                    .text_size(px(12.5))
-                    .text_color(color(MUTED))
-                    .child(detail),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(headline),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .line_height(rems(1.4))
+                            .text_color(color(MUTED))
+                            .child(detail),
+                    ),
             )
     }
 

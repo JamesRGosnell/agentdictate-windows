@@ -216,6 +216,9 @@ pub enum CopilotEvent {
         seen: Vec<String>,
     },
     Ending,
+    /// The finished meeting is open on the Meetings page with its
+    /// transcript, where its summary follows: the bar has no more to show.
+    NotesOpened,
     NotesSaved {
         path: String,
         /// Overview, key points, decisions, and action items, in Markdown.

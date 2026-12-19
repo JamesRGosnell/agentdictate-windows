@@ -45,6 +45,11 @@ pub(super) const VOICES: [u32; 6] = [
 pub(super) const DANGER: u32 = 0xf87171ff;
 pub(super) const WARNING: u32 = 0xfbbf24ff;
 pub(super) const SHADOW_MARGIN: f32 = 14.0;
+/// The label under the bar for the control the mouse is on. It is opaque:
+/// it may lie over the panel's top edge.
+pub(super) const CAPTION_GLASS: u32 = 0x1c1c20ff;
+pub(super) const CAPTION_HEIGHT: f32 = 22.0;
+pub(super) const CAPTION_GAP: f32 = 3.0;
 pub(super) const PILL_HEIGHT: f32 = 38.0;
 pub(super) const PANEL_RADIUS: f32 = 18.0;
 /// The shortest the live panel shrinks to around little content.
@@ -276,6 +281,8 @@ pub(super) fn fit_probe(
 pub(super) struct ShapeTracker {
     pub(super) bar: Option<Bounds<Pixels>>,
     pub(super) panel: Option<Bounds<Pixels>>,
+    /// The label under the bar, while it shows.
+    pub(super) caption: Option<Bounds<Pixels>>,
     /// The window scale; the host region is in device pixels, so moving to a
     /// monitor with different scaling must reapply the same logical shape.
     scale: f32,
@@ -299,6 +306,10 @@ impl ShapeTracker {
             })
             .into_iter()
             .chain(self.panel.map(|bounds| shape(bounds, PANEL_RADIUS)))
+            .chain(
+                self.caption
+                    .map(|bounds| shape(bounds, CAPTION_HEIGHT / 2.0)),
+            )
             .collect()
     }
 }
@@ -323,11 +334,35 @@ pub(super) fn apply_shape(
     cx.spawn(async move |_| host.set_shape(&shapes)).detach();
 }
 
+/// Which visible part of the window a probe measures.
+#[derive(Clone, Copy)]
+enum Part {
+    Bar,
+    Panel,
+    Caption,
+}
+
 /// An invisible element that reports its parent's bounds for the window shape.
 pub(super) fn shape_probe(
     tracker: &Rc<RefCell<ShapeTracker>>,
     host: &Rc<dyn CopilotWindowHost>,
     panel: bool,
+) -> impl IntoElement + use<> {
+    part_probe(tracker, host, if panel { Part::Panel } else { Part::Bar })
+}
+
+/// The same for the label under the bar.
+pub(super) fn caption_probe(
+    tracker: &Rc<RefCell<ShapeTracker>>,
+    host: &Rc<dyn CopilotWindowHost>,
+) -> impl IntoElement + use<> {
+    part_probe(tracker, host, Part::Caption)
+}
+
+fn part_probe(
+    tracker: &Rc<RefCell<ShapeTracker>>,
+    host: &Rc<dyn CopilotWindowHost>,
+    part: Part,
 ) -> impl IntoElement + use<> {
     let tracker = Rc::clone(tracker);
     let host = Rc::clone(host);
@@ -336,10 +371,10 @@ pub(super) fn shape_probe(
             {
                 let mut shape = tracker.borrow_mut();
                 shape.scale = window.scale_factor();
-                if panel {
-                    shape.panel = Some(bounds);
-                } else {
-                    shape.bar = Some(bounds);
+                match part {
+                    Part::Bar => shape.bar = Some(bounds),
+                    Part::Panel => shape.panel = Some(bounds),
+                    Part::Caption => shape.caption = Some(bounds),
                 }
             }
             apply_shape(&tracker, &host, cx);

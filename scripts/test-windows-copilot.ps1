@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$Binary,
-    [ValidateSet('live','streaming','transcript','naming','settings','collapsed','prompting','hint','hintfact','hintpoint','hintalert','typed','empty','welcome','wrapup','overview','meetings','plan','planprompt','prepared','process')][string]$State = 'live',
+    [ValidateSet('live','streaming','transcript','naming','settings','collapsed','prompting','hint','hintfact','hintpoint','hintalert','caption','ending','hints','typed','empty','welcome','wrapup','overview','justended','meetings','plan','planprompt','prepared','process')][string]$State = 'live',
     [string]$Output,
     # With 'process': leave the window visible to capture so it can be inspected.
     [switch]$Visible,

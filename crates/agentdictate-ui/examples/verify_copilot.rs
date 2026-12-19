@@ -63,10 +63,11 @@ fn main() {
         .into_iter()
         .enumerate()
         {
-            let _ = index;
+            // The user spoke first, then the other side.
+            let mine = index < 5;
             feed(CopilotEvent::Levels {
-                me: level * 0.6,
-                them: level,
+                me: if mine { level } else { level * 0.2 },
+                them: if mine { level * 0.2 } else { level },
             });
         }
         let lines = [
@@ -200,7 +201,14 @@ fn main() {
         model.apply(CopilotEvent::Plan(Some(Box::new(vendor_plan()))));
         model.clear_answers();
     }
-    if matches!(state.as_str(), "overview" | "meetings" | "prepared") {
+    if state == "hints" {
+        model.clear_answers();
+        model.apply(CopilotEvent::Insights(CopilotInsights::default()));
+    }
+    if matches!(
+        state.as_str(),
+        "overview" | "meetings" | "justended" | "prepared"
+    ) {
         // The Settings window's Overview card that starts the copilot, or its
         // Meetings page with one meeting open.
         use agentdictate_core::{WorkflowPhase, WorkflowSnapshot};
@@ -208,7 +216,10 @@ fn main() {
             AgentDictateWindowFrame, MeetingDetailViewModel, MeetingNoteViewModel,
             MeetingsViewModel, Route, SettingsShell, ShellViewModel, WorkspaceViewModel,
         };
-        let meetings = state == "meetings";
+        // "justended" is the meeting as it opens when the call ends: its
+        // transcript is there and its summary is on its way.
+        let just_ended = state == "justended";
+        let meetings = state == "meetings" || just_ended;
         let prepared = state == "prepared";
         Application::new()
             .with_assets(AgentDictateAssets)
@@ -262,14 +273,23 @@ fn main() {
                                 started: note.started.clone(),
                                 duration: note.duration.clone(),
                                 with: note.with.clone(),
-                                summary: "Acme is evaluating dictation for about 200 engineers and asked for annual pricing.\n\n**Key points**\n- Needs strong technical vocabulary and terminal support\n- 200 seats on annual billing: **$18 per seat per month**\n\n**Decisions**\n- Start with a 30-day pilot for 25 engineers\n\n**Action items**\n- Me: send the pilot agreement by Friday\n- Them: name a pilot lead".into(),
-                                follow_up: Some("Hi Sam,\n\nThanks for the time today. As discussed, we'll start with a **30-day pilot for 25 engineers**.\n\nBest,\nJames".into()),
+                                summary: if just_ended {
+                                    String::new()
+                                } else {
+                                    "Acme is evaluating dictation for about 200 engineers and asked for annual pricing.\n\n**Key points**\n- Needs strong technical vocabulary and terminal support\n- 200 seats on annual billing: **$18 per seat per month**\n\n**Decisions**\n- Start with a 30-day pilot for 25 engineers\n\n**Action items**\n- Me: send the pilot agreement by Friday\n- Them: name a pilot lead".into()
+                                },
+                                follow_up: if just_ended {
+                                    None
+                                } else {
+                                    Some("Hi Sam,\n\nThanks for the time today. As discussed, we'll start with a **30-day pilot for 25 engineers**.\n\nBest,\nJames".into())
+                                },
                                 answers: String::new(),
                                 promises: note.promises.clone(),
                                 my_notes: String::new(),
                                 scorecard: "- **You spoke:** 44% of the words (880 of 2000)".into(),
                                 transcript: "**[0:04] Dana Ruiz:** Thanks for making time. We're evaluating dictation tools for about two hundred engineers.\n\n**[0:11] You:** Great, happy to walk you through it.".into(),
                                 leadlord_ready: true,
+                                summary_pending: just_ended,
                             }),
                             notes,
                             answer: None,
@@ -284,6 +304,9 @@ fn main() {
                             point(px(40.), px(40.)),
                             size(px(1_100.), px(760.)),
                         ))),
+                        // The frame the real window has: its own title bar.
+                        titlebar: Some(gpui_component::TitleBar::title_bar_options()),
+                        window_decorations: Some(gpui::WindowDecorations::Client),
                         focus: false,
                         ..Default::default()
                     },
@@ -319,7 +342,7 @@ fn main() {
     }
     let collapsed = matches!(
         state.as_str(),
-        "collapsed" | "hint" | "hintfact" | "hintpoint" | "hintalert"
+        "collapsed" | "caption" | "ending" | "hint" | "hintfact" | "hintpoint" | "hintalert"
     );
     let height = COPILOT_TOP_MARGIN
         + COPILOT_BAR_HEIGHT
@@ -422,7 +445,7 @@ fn main() {
                                         kind: HintKind::Point,
                                         label: String::new(),
                                         text: "Volume tier applies; offer the 25-seat pilot".into(),
-                                        grounding: Some(Grounding::General),
+                                        grounding: Some(Grounding::Mine),
                                     }),
                                     _ => CopilotEvent::Alert(CopilotAlert {
                                         kind: AlertKind::Mention,
@@ -468,6 +491,49 @@ fn main() {
                                 view.begin_naming(1, window, cx);
                             }
                             "collapsed" => view.set_panel_open(false, cx),
+                            // The bar with the mouse on its line-to-say button.
+                            "caption" => {
+                                view.set_panel_open(false, cx);
+                                view.show_assist_caption(cx);
+                            }
+                            // The meeting was just ended by hand.
+                            "ending" => view.apply(CopilotEvent::Ending, window, cx),
+                            // Nothing asked yet: what the bar has shown.
+                            "hints" => {
+                                use agentdictate_core::{CopilotHint, Grounding, HintKind};
+                                for (kind, label, text, grounding) in [
+                                    (
+                                        HintKind::Term,
+                                        "SOC 2 Type II",
+                                        "an audit of your controls over several months",
+                                        None,
+                                    ),
+                                    (
+                                        HintKind::Fact,
+                                        "",
+                                        "Annual plan is $18 a seat from 150 seats",
+                                        Some(Grounding::Mine),
+                                    ),
+                                    (
+                                        HintKind::Point,
+                                        "",
+                                        "Volume tier applies; offer the 25-seat pilot",
+                                        Some(Grounding::Mine),
+                                    ),
+                                ] {
+                                    view.apply(
+                                        CopilotEvent::Hint(CopilotHint {
+                                            kind,
+                                            label: label.into(),
+                                            text: text.into(),
+                                            grounding,
+                                        }),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                view.set_panel_open(true, cx);
+                            }
                             _ => view.set_panel_open(true, cx),
                         });
                         cx.new(|cx| Root::new(view, window, cx))

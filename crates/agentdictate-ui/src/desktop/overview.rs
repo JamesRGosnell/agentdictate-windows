@@ -396,8 +396,9 @@ fn copilot_card(theme: ThemeTokens, cx: &mut Context<SettingsShell>) -> gpui::Di
                         .text_xs()
                         .text_color(gpui_color(theme.text_muted))
                         .child(
-                            "Live answers during calls, hidden from screen sharing. \
-                             In a call, your dictation shortcut opens it.",
+                            "A small bar for your calls: one line when a glance would help, a line \
+                             to say when you ask, and the notes when you hang up. Nobody you share \
+                             your screen with sees it. In a call, your dictation shortcut opens it.",
                         ),
                 )
                 .child(
@@ -408,10 +409,10 @@ fn copilot_card(theme: ThemeTokens, cx: &mut Context<SettingsShell>) -> gpui::Di
                         .text_color(gpui_color(theme.text_muted))
                         .child(key("Ctrl"))
                         .child(key("Enter"))
-                        .child(gpui::div().pr_2().child("Ask AI"))
+                        .child(gpui::div().pr_2().child("Line to say"))
                         .child(key("Ctrl"))
                         .child(key("\\"))
-                        .child(gpui::div().child("Show/Hide")),
+                        .child(gpui::div().child("Show or hide")),
                 ),
         )
         .child(

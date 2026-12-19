@@ -1,7 +1,9 @@
 use agentdictate_core::EmailDraft;
 use gpui::{ClipboardItem, Context, Entity, SharedString, Window, prelude::*, px, rems};
 use gpui_component::{
-    Sizable, h_flex,
+    Sizable,
+    button::ButtonVariants,
+    h_flex,
     highlighter::HighlightTheme,
     input::{Input, InputState},
     text::{TextView, TextViewStyle},
@@ -106,6 +108,10 @@ struct ListExtras {
     answer: Option<MeetingsAnswer>,
     feedback: Option<String>,
 }
+
+/// The widest a meeting's notes are set: a line longer than this is hard to
+/// read back along.
+const READING_WIDTH: f32 = 820.0;
 
 /// People shown as chips before the rest are left to search.
 const MAX_PEOPLE_CHIPS: usize = 10;
@@ -379,7 +385,7 @@ pub(super) fn meeting_row(
         id: note.id.clone(),
     };
     let selector = action.selector();
-    let metadata = note.metadata();
+    let metadata = note.when();
     let overview = match (note.with.trim(), note.overview.trim()) {
         ("", overview) => overview.to_owned(),
         (with, "") => format!("With {with}"),
@@ -459,7 +465,7 @@ fn detail_view(
             gpui::div()
                 .w_full()
                 .text_sm()
-                .line_height(rems(1.5))
+                .line_height(rems(1.6))
                 .text_color(gpui_color(theme.text))
                 .child(
                     TextView::markdown(SharedString::from(id.to_owned()), text, window, cx)
@@ -469,7 +475,11 @@ fn detail_view(
         };
     let section = |title: &'static str| {
         gpui::div()
-            .pt_2()
+            .w_full()
+            .mt_2()
+            .pt_4()
+            .border_t_1()
+            .border_color(gpui_color(theme.border))
             .text_xs()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(gpui_color(theme.text_muted))
@@ -507,118 +517,47 @@ fn detail_view(
     } else {
         delete.selector()
     };
-    let metadata = match detail.with.trim() {
-        "" => detail.metadata(),
-        with => format!("{} \u{00b7} With {with}", detail.metadata()),
+    let metadata = match (detail.when(), detail.with.trim()) {
+        (when, "") => when,
+        (when, with) if when.is_empty() => format!("With {with}"),
+        (when, with) => format!("{when} \u{00b7} With {with}"),
     };
     let follow_up = detail.follow_up.clone();
     let draft = follow_up
         .as_deref()
         .map(|email| EmailDraft::from_follow_up(email, &detail.title));
     let export = detail.export_markdown();
+    let sections = detail.summary_sections();
+    let rows = detail.transcript_rows();
+    // The page reads as a document: what is done with the whole meeting is
+    // quiet in the corner, what is done next stands under the title, and what
+    // is done with the email sits on the email.
     let mut page = v_flex()
         .debug_selector(|| "meetings-detail".to_owned())
         .w_full()
-        .gap_3()
+        .max_w(px(READING_WIDTH))
+        .gap_4()
         .child(
             h_flex()
                 .w_full()
-                .gap_2()
+                .gap_1()
                 .child(
                     action_button(SharedString::from(back_selector.clone()))
                         .debug_selector(move || back_selector)
                         .small()
-                        .label("All meetings")
+                        .ghost()
+                        .label("\u{2039} All meetings")
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             shell.emit_workspace_action(back.clone(), cx);
                             cx.notify();
                         })),
                 )
                 .child(gpui::div().flex_1())
-                .when_some(draft, |row, draft| {
-                    row.child(
-                        action_button(SharedString::from(draft_email_selector.clone()))
-                            .debug_selector(move || draft_email_selector)
-                            .small()
-                            .label("Draft email")
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                // Mail apps cut long links: such an email
-                                // waits on the clipboard to be pasted in.
-                                let complete = draft.mailto().1;
-                                if !complete {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        draft.body.clone(),
-                                    ));
-                                }
-                                shell.emit_workspace_action_then(
-                                    draft_email.clone(),
-                                    if complete {
-                                        "Opened a draft in your mail app. Nothing is sent until you send it."
-                                            .to_owned()
-                                    } else {
-                                        "Opened a draft in your mail app; paste the email from your clipboard."
-                                            .to_owned()
-                                    },
-                                    cx,
-                                );
-                                cx.notify();
-                            })),
-                    )
-                })
-                .when(detail.can_write_email(), |row| {
-                    row.child(
-                        action_button(SharedString::from(write_email_selector.clone()))
-                            .debug_selector(move || write_email_selector)
-                            .small()
-                            .label("Write email")
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.emit_workspace_action_while(
-                                    write_email.clone(),
-                                    "Writing the follow-up email\u{2026}".to_owned(),
-                                    "Email written. Read it below, then click Draft email to open it in your mail app."
-                                        .to_owned(),
-                                    cx,
-                                );
-                                cx.notify();
-                            })),
-                    )
-                })
-                .when_some(follow_up.clone(), |row, email| {
-                    row.child(
-                        action_button("meetings-copy-follow-up")
-                            .debug_selector(|| "meetings-copy-follow-up".to_owned())
-                            .small()
-                            .label("Copy email")
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(email.clone()));
-                                shell.set_route_feedback_for(
-                                    Route::Meetings,
-                                    "Copied. Paste it into your email.".to_owned(),
-                                );
-                                cx.notify();
-                            })),
-                    )
-                })
-                .when(detail.can_send_to_leadlord(), |row| {
-                    row.child(
-                        action_button(SharedString::from(send_selector.clone()))
-                            .debug_selector(move || send_selector)
-                            .small()
-                            .label(if send_pending {
-                                "Confirm send"
-                            } else {
-                                "Send to Leadlord"
-                            })
-                            .on_click(cx.listener(move |shell, _, _, cx| {
-                                shell.request_destructive_action(send.clone(), cx);
-                                cx.notify();
-                            })),
-                    )
-                })
                 .child(
                     action_button("meetings-copy-notes")
                         .debug_selector(|| "meetings-copy-notes".to_owned())
                         .small()
+                        .ghost()
                         .label("Copy notes")
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(export.clone()));
@@ -634,6 +573,7 @@ fn detail_view(
                     action_button(SharedString::from(open_file_selector.clone()))
                         .debug_selector(move || open_file_selector)
                         .small()
+                        .ghost()
                         .label("Open file")
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             shell.emit_workspace_action(open_file.clone(), cx);
@@ -644,10 +584,12 @@ fn detail_view(
                     action_button(SharedString::from(delete_selector.clone()))
                         .debug_selector(move || delete_selector)
                         .small()
-                        .label(if delete_pending {
-                            "Confirm delete"
-                        } else {
-                            "Delete"
+                        .map(|button| {
+                            if delete_pending {
+                                button.danger().label("Confirm delete")
+                            } else {
+                                button.ghost().label("Delete")
+                            }
                         })
                         .on_click(cx.listener(move |shell, _, _, cx| {
                             shell.request_destructive_action(delete.clone(), cx);
@@ -655,37 +597,143 @@ fn detail_view(
                         })),
                 ),
         )
-        .when_some(feedback, |page, feedback| {
-            page.child(
-                gpui::div()
-                    .debug_selector(|| "meetings-feedback".to_owned())
-                    .text_xs()
-                    .text_color(gpui_color(theme.text_muted))
-                    .child(feedback),
-            )
-        })
         .child(
             v_flex()
                 .gap_1()
                 .child(
                     gpui::div()
                         .debug_selector(|| "meetings-detail-title".to_owned())
-                        .text_xl()
+                        .text_size(px(22.))
+                        .line_height(rems(1.3))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .child(detail.title.clone()),
                 )
                 .child(
                     gpui::div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(gpui_color(theme.text_muted))
                         .child(metadata),
                 ),
         );
-    if !detail.summary.is_empty() {
+    let can_send = detail.can_send_to_leadlord();
+    let can_write = detail.can_write_email();
+    if detail.summary_pending {
+        // The meeting has just ended. What can be read is here already; the
+        // rest arrives on this page by itself.
         page = page.child(
-            markdown("meetings-summary", detail.summary, window, cx)
-                .debug_selector(|| "meetings-summary".to_owned()),
+            h_flex()
+                .debug_selector(|| "meetings-summary-pending".to_owned())
+                .w_full()
+                .gap_3()
+                .p_3()
+                .rounded_lg()
+                .bg(gpui_color(theme.surface))
+                .border_1()
+                .border_color(gpui_color(theme.border))
+                .child(
+                    gpui::div()
+                        .size_2()
+                        .flex_none()
+                        .rounded_full()
+                        .bg(gpui_color(theme.accent)),
+                )
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            gpui::div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child("Writing the summary and follow-up email\u{2026}"),
+                        )
+                        .child(
+                            gpui::div()
+                                .text_xs()
+                                .text_color(gpui_color(theme.text_muted))
+                                .child(if detail.leadlord_ready {
+                                    "They appear here in about a minute, with Send to Leadlord. The transcript is below."
+                                } else {
+                                    "They appear here in about a minute. The transcript is below."
+                                }),
+                        ),
+                ),
         );
+    }
+    if can_send || can_write {
+        page = page.child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .when(can_send, |row| {
+                    row.child(
+                        action_button(SharedString::from(send_selector.clone()))
+                            .debug_selector(move || send_selector)
+                            .primary()
+                            .label(if send_pending {
+                                "Confirm: send to Leadlord"
+                            } else {
+                                "Send to Leadlord"
+                            })
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.request_destructive_action(send.clone(), cx);
+                                cx.notify();
+                            })),
+                    )
+                })
+                .when(can_write, |row| {
+                    row.child(
+                        action_button(SharedString::from(write_email_selector.clone()))
+                            .debug_selector(move || write_email_selector)
+                            .label("Write follow-up email")
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.emit_workspace_action_while(
+                                    write_email.clone(),
+                                    "Writing the follow-up email\u{2026}".to_owned(),
+                                    "Email written. Read it below, then click Draft email to open it in your mail app."
+                                        .to_owned(),
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    )
+                }),
+        );
+    }
+    if let Some(feedback) = feedback {
+        page = page.child(
+            gpui::div()
+                .debug_selector(|| "meetings-feedback".to_owned())
+                .text_sm()
+                .text_color(gpui_color(theme.accent))
+                .child(feedback),
+        );
+    }
+    if !sections.is_empty() {
+        let mut summary = v_flex()
+            .debug_selector(|| "meetings-summary".to_owned())
+            .w_full()
+            .gap_1();
+        for (index, part) in sections.into_iter().enumerate() {
+            if let Some(heading) = part.heading {
+                summary = summary.child(
+                    gpui::div()
+                        .pt_3()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(gpui_color(theme.text))
+                        .child(heading),
+                );
+            }
+            if !part.body.is_empty() {
+                summary = summary.child(markdown(
+                    &format!("meetings-summary-{index}"),
+                    part.body,
+                    window,
+                    cx,
+                ));
+            }
+        }
+        page = page.child(summary);
     }
     if !detail.my_notes.is_empty() {
         page = page.child(section("YOUR NOTES")).child(
@@ -694,30 +742,139 @@ fn detail_view(
         );
     }
     if let Some(email) = follow_up {
+        let copy = email.clone();
         page = page.child(
             v_flex()
                 .debug_selector(|| "meetings-follow-up".to_owned())
                 .w_full()
-                .gap_2()
+                .gap_3()
                 .p_4()
                 .rounded_lg()
                 .bg(gpui_color(theme.surface))
                 .border_1()
                 .border_color(gpui_color(theme.border))
-                .child(section("FOLLOW-UP EMAIL"))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(
+                            gpui::div()
+                                .flex_1()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(gpui_color(theme.text_muted))
+                                .child("FOLLOW-UP EMAIL"),
+                        )
+                        .child(
+                            action_button("meetings-copy-follow-up")
+                                .debug_selector(|| "meetings-copy-follow-up".to_owned())
+                                .small()
+                                .ghost()
+                                .label("Copy")
+                                .on_click(cx.listener(move |shell, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                    shell.set_route_feedback_for(
+                                        Route::Meetings,
+                                        "Copied. Paste it into your email.".to_owned(),
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                        .when_some(draft, |row, draft| {
+                            row.child(
+                                action_button(SharedString::from(draft_email_selector.clone()))
+                                    .debug_selector(move || draft_email_selector)
+                                    .small()
+                                    .label("Open in mail app")
+                                    .on_click(cx.listener(move |shell, _, _, cx| {
+                                        // Mail apps cut long links: such an email
+                                        // waits on the clipboard to be pasted in.
+                                        let complete = draft.mailto().1;
+                                        if !complete {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                draft.body.clone(),
+                                            ));
+                                        }
+                                        shell.emit_workspace_action_then(
+                                            draft_email.clone(),
+                                            if complete {
+                                                "Opened a draft in your mail app. Nothing is sent until you send it."
+                                                    .to_owned()
+                                            } else {
+                                                "Opened a draft in your mail app; paste the email from your clipboard."
+                                                    .to_owned()
+                                            },
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
                 .child(markdown("meetings-follow-up-text", email, window, cx)),
         );
     }
     if !detail.answers.is_empty() {
-        page = page.child(section("COPILOT ANSWERS")).child(markdown(
+        page = page.child(section("FROM THE COPILOT")).child(markdown(
             "meetings-answers",
             detail.answers,
             window,
             cx,
         ));
     }
-    page.child(section("TRANSCRIPT")).child(
-        markdown("meetings-transcript", detail.transcript, window, cx)
-            .debug_selector(|| "meetings-transcript".to_owned()),
+    page = page.child(section("TRANSCRIPT"));
+    if rows.is_empty() {
+        return page.child(
+            markdown("meetings-transcript", detail.transcript, window, cx)
+                .debug_selector(|| "meetings-transcript".to_owned()),
+        );
+    }
+    // Who spoke and when stand apart from what was said, so a line can be
+    // found by scanning the names.
+    page.child(
+        v_flex()
+            .debug_selector(|| "meetings-transcript".to_owned())
+            .w_full()
+            .gap_3()
+            .children(rows.into_iter().map(|row| {
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .w(px(132.))
+                            .flex_none()
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .line_height(rems(1.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(gpui_color(if row.mine {
+                                        theme.info
+                                    } else {
+                                        theme.accent
+                                    }))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(row.speaker),
+                            )
+                            .child(
+                                gpui::div()
+                                    .text_xs()
+                                    .text_color(gpui_color(theme.text_muted))
+                                    .child(row.time),
+                            ),
+                    )
+                    .child(
+                        gpui::div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .line_height(rems(1.5))
+                            .text_color(gpui_color(theme.text))
+                            .child(row.text),
+                    )
+            })),
     )
 }

@@ -31,6 +31,8 @@ pub const COPILOT_SETTINGS_LINK: &str = "agentdictate://settings/meeting-copilot
 
 /// Number of recent level samples kept for each mini waveform.
 pub const LEVEL_HISTORY: usize = 14;
+/// How many hints the panel can show again.
+const HINTS_KEPT: usize = 24;
 
 /// A visible, rounded part of the copilot window in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,6 +59,10 @@ pub trait CopilotWindowHost: 'static {
     /// Limits the window to its visible shapes, so clicks on the transparent
     /// area around the bar and panel reach the windows underneath.
     fn set_shape(&self, _shapes: &[CopilotShape]) {}
+    /// The mouse has left the window. A platform that tells the toolkit only
+    /// that it left, not where it went, says here that it is outside, so
+    /// nothing stays drawn as if under the mouse.
+    fn mouse_left(&self) {}
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,6 +244,9 @@ pub struct CopilotViewModel {
     pub alert: Option<CopilotAlert>,
     /// The one short line the bar shows by itself, until it has been read.
     pub hint: Option<CopilotHint>,
+    /// Every hint so far with when it came, oldest first: one that was
+    /// missed on the bar can still be read in the panel.
+    pub hints: Vec<(u64, CopilotHint)>,
     /// What earlier meetings say about the people on the call.
     pub brief: Option<String>,
     /// The meeting was ended by hand: its notes are announced on the bar
@@ -288,9 +297,19 @@ impl CopilotViewModel {
             plan_next: None,
             alert: None,
             hint: None,
+            hints: Vec::new(),
             brief: None,
             notes_quiet: false,
         }
+    }
+
+    /// How far into the session it is now, in milliseconds.
+    fn offset_now(&self) -> u64 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        now.saturating_sub(self.session_started_unix_ms).max(0) as u64
     }
 
     /// How many checklist items are done, and how many there are.
@@ -633,7 +652,7 @@ impl CopilotViewModel {
             CopilotEvent::Show => return CopilotEffect::Show,
             CopilotEvent::AssistPressed => return CopilotEffect::Assist,
             CopilotEvent::FocusAsk => return CopilotEffect::FocusAsk,
-            CopilotEvent::Ending => self.ending = true,
+            CopilotEvent::Ending | CopilotEvent::NotesOpened => self.ending = true,
             CopilotEvent::Knowledge(knowledge) => self.knowledge = knowledge,
             CopilotEvent::Speakers { names, seen } => {
                 self.speaker_names = names;
@@ -661,7 +680,13 @@ impl CopilotViewModel {
                 self.plan_next = None;
             }
             CopilotEvent::Alert(alert) => self.alert = Some(alert),
-            CopilotEvent::Hint(hint) => self.hint = Some(hint),
+            CopilotEvent::Hint(hint) => {
+                self.hints.push((self.offset_now(), hint.clone()));
+                if self.hints.len() > HINTS_KEPT {
+                    self.hints.remove(0);
+                }
+                self.hint = Some(hint);
+            }
             CopilotEvent::Brief(brief) => self.brief = Some(brief),
             CopilotEvent::Exit => return CopilotEffect::Exit,
         }

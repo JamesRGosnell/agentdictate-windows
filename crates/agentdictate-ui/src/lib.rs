@@ -47,8 +47,8 @@ pub use history::{
     HistoryViewModel, RecoveryItemViewModel, RecoveryStage, RecoveryViewModel, TranscriptViewModel,
 };
 pub use meetings::{
-    MeetingDetailViewModel, MeetingNoteViewModel, MeetingsAnswer, MeetingsViewModel,
-    OpenPromiseViewModel, PersonViewModel,
+    MeetingDetailViewModel, MeetingNoteViewModel, MeetingsAnswer, MeetingsViewModel, NotesSection,
+    OpenPromiseViewModel, PersonViewModel, TranscriptRow,
 };
 pub use model_catalog::{
     ModelCatalogOptionViewModel, ModelCatalogStatusSource, ModelCatalogStatusViewModel,

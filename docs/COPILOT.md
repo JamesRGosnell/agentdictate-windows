@@ -44,17 +44,29 @@ starts closed, in four parts:
   knowledge, and, when that is Leadlord, its setup.
 
 **Ask your documents** comes last under Advanced. During a call, the sliders
-button on the bar opens a short sheet with **When to answer**, **Goal for this
-meeting**, **Meeting type**, **Spoken language**, **Open knowledge folder**,
-and **More settings**, which opens the AgentDictate window's Settings.
+button at the top of the panel opens a short sheet with **When to write a line
+to say**, **Goal for this meeting**, **Meeting type**, **Spoken language**,
+**Open knowledge folder**, and **More settings**, which opens the AgentDictate
+window's Settings.
 
 The copilot appears as a small bar at the top center of the primary monitor.
-Drag any empty part of the bar to move it; it stays where you put it, in this
-meeting and the next, and the panel moves up if it would open past the bottom
-of the screen. Clicks beside
-the bar and panel reach the window underneath. The copilot starts listening
-immediately; the timer shows the session length and the meter shows audio from
-both sides.
+At rest it spells nothing out. From the left it is:
+
+- **The orb.** Click it for a line to say, the same as <kbd>Ctrl</kbd> +
+  <kbd>Enter</kbd>.
+- **The status.** The meter shows audio from both sides and the timer shows
+  the session length. It is also where you hold the bar to drag it: a click
+  there never stops the listening. If listening is paused or the audio fails,
+  the status becomes the button that starts it again.
+- **The chevron.** Opens and closes the panel: answers, the transcript,
+  the question box, pausing, and settings.
+- **Hide**, and **End**, which asks for a second click.
+
+Put the mouse on any of them and its name and shortcut show in a small label
+under the bar. The bar stays where you drag it, in this meeting and the next,
+and the panel moves up if it would open past the bottom of the screen. Clicks
+beside the bar and panel reach the window underneath. The copilot starts
+listening immediately.
 
 While a session is listening, its own icon sits in the notification area, even
 when the window is hidden: click it to show or hide the copilot, or right-click
@@ -89,7 +101,7 @@ Then start the copilot in the meeting as usual:
   now, or its circle to tick it yourself. While the panel is open, suggestions
   appear there under **Ask next** instead of on the bar. Ending the meeting
   says how many questions are still open.
-- **Ask AI knows the plan.** Its lines, and the answers to what you type,
+- **The line to say knows the plan.** Its lines, and the answers to what you type,
   draw on your questions and what has been learned so far.
 - **The notes answer them.** The wrap-up lists each question with its answer
   or what is still unclear, then **Where this leaves you** for the decision
@@ -110,7 +122,7 @@ shows what would be prepared from a text file and, given a script of `Me:` and
 
 | Shortcut | Action |
 | --- | --- |
-| <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | **Ask AI**: what should I say right now, using the conversation and your screen. Press it again for everything behind the line |
+| <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | **Line to say**: what should I say right now, using the conversation and your screen. Press it again for everything behind the line |
 | <kbd>Ctrl</kbd> + <kbd>\\</kbd> | Show or hide the copilot |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Enter</kbd> | Type a question |
 | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Backspace</kbd> | **Catch me up**: what the last two minutes covered and what is waiting on you |
@@ -148,6 +160,11 @@ does not reach other apps, including chat apps that use it to send.
     full line to say, which makes that point and is already drafted.
   - Hints never cover a line you are saying or a panel you are reading, and
     an alert keeps the bar until it has had its time.
+  - A hint leaves by itself after about nine seconds; the line along its
+    lower edge shows how long it has. It stays while the mouse is on it.
+  - A hint that names a fact says where it is from, in words: **From your
+    docs**. **Say it** on the hint is the line-to-say shortcut.
+  - One you missed is still in the panel, under **Hints so far**.
   - Every hint shown is saved with the notes, under the copilot's answers,
     so you can check afterwards what the bar told you.
   - They need the **Claude API** or **OpenAI API** engine. **Hints on the
@@ -203,14 +220,13 @@ does not reach other apps, including chat apps that use it to send.
   not. A question is drafted the moment it is transcribed, while it is being
   judged, and shown only once confirmed; a rejected draft is discarded unseen,
   so checking adds almost no delay.
-- **When to answer.** The first choice in the copilot's settings, both in the
-  AgentDictate window's Settings under Meeting Copilot and at the top of the
-  in-call settings sheet. **Automatically** answers as described above.
-  **When I ask** shows an answer only when you press <kbd>Ctrl</kbd> +
-  <kbd>Enter</kbd> or **Ask AI**; it is the fastest way to an answer, because
-  nothing waits for the other side to stop talking, and the bar tints **Ask
-  AI** to show the mode. Transcript, insights, and notes work the same in
-  both.
+- **When to write a line to say.** The first choice in the copilot's
+  settings, both in the AgentDictate window's Settings under Meeting Copilot
+  and at the top of the in-call settings sheet. **Automatically** answers as
+  described above. **When I ask** writes a line only when you press
+  <kbd>Ctrl</kbd> + <kbd>Enter</kbd> or click the orb; it is the fastest way
+  to one, because nothing waits for the other side to stop talking. Hints,
+  the transcript, insights, and notes work the same in both.
 - **Live insights.** In the panel: the current topic, a short summary, and any
   unanswered question directed at you as a card you can click to answer. Insights also tell a conversation you take part in from a
   presentation or a video or podcast you are watching; in the latter two,
@@ -278,20 +294,21 @@ does not reach other apps, including chat apps that use it to send.
 - **When the meeting ends.** The copilot writes notes with a summary, key
   points, decisions, action items, open questions, a section for the meeting
   type, and, when you took part in a conversation, a ready-to-send follow-up
-  email with its subject line. When you end it yourself with **✕**, the bar
-  closes at once; when a session ends on its own, a small bar says the notes
-  are being written. Once they are saved, the AgentDictate window opens on
-  that meeting's page, with **Draft email**, **Copy email**, **Copy notes**,
-  and **Send to Leadlord** on it, and the copilot closes. Writing the summary
-  can take up to a minute.
+  email with its subject line. When you end it, the bar says **Saving your
+  meeting…** for the few seconds the last words take to be transcribed. Then
+  the AgentDictate window opens on that meeting's page with its transcript,
+  and the bar leaves. The summary and the email take up to a minute more and
+  appear on that page by themselves; until they do, the page says they are
+  being written. **Send to Leadlord** stands under the title once they are in,
+  the email has **Copy** and **Open in mail app** on it, and **Copy notes**,
+  **Open file**, and **Delete** are in the corner.
 - **Wrap-up.** Where the AgentDictate window cannot be opened, a small **Notes
   ready** bar appears instead, with **Wrap-up** and **Draft email**; it leaves
   by itself. The wrap-up shows the notes with **Draft email**, which opens the email as a
   draft in your mail app (Outlook, when it handles email links) and never sends
   it, **Copy email**, **Open notes**, and the full transcript one tab away. An
   email too long for a mail link opens with its subject, and its text waits on
-  the clipboard to paste in; press **Done** when you are finished. Press **✕** again while the
-  notes are being written to close as soon as they are saved. Notes, with the
+  the clipboard to paste in; press **Done** when you are finished. Notes, with the
   copilot's answers and the transcript, are saved in
   `%LOCALAPPDATA%\AgentDictate\meetings`. A summary that comes back cut off is
   asked for once more; if that fails too, the notes keep the transcript without
@@ -323,7 +340,10 @@ does not reach other apps, including chat apps that use it to send.
   failed. Your lines carry your name from Settings, and voices without a name
   stay "Them A".
 
-The chevron on the bar opens and closes the panel.
+The chevron on the bar opens and closes the panel. Its **Live** tab holds the
+answers, your prepared questions, the hints so far, and the live summary;
+**Transcript** is one tab away. The pause and sliders buttons at its top right
+pause the listening and open the settings sheet.
 
 ## Your knowledge
 
@@ -488,7 +508,7 @@ under Advanced, Answers.
 
 - Transcription uses the ChatGPT dictation service through your sign-in, or the
   OpenAI API if you configured a key. Answers go to the engine you choose.
-  Screenshots are sent only for Ask AI, typed questions, and Explain my screen,
+  Screenshots are sent only for a line to say, typed questions, and Explain my screen,
   and only while **Use my screen** is on. With it on, the meeting app's window
   is also read while the other side speaks, until everyone has a name: at most
   every few seconds and 40 times a session, and paused while no call is in

@@ -99,12 +99,37 @@ impl Engine {
         // The notes are saved before the summary is asked for, which can
         // take a minute: closing the copilot meanwhile loses nothing.
         let saved = self.save_notes(None);
+        // The finished meeting opens on the Meetings page at once, with its
+        // transcript. Its summary and email follow onto that page when they
+        // are written, so nothing appears over the user's work a minute
+        // after they hung up. A marker beside the notes says they are on
+        // their way.
+        let marker = saved
+            .as_ref()
+            .ok()
+            .filter(|_| !close_requested)
+            .map(|path| crate::meetings::summary_marker(path));
+        let opened = match (&saved, &marker) {
+            (Ok(path), Some(marker)) => {
+                let _ = std::fs::write(marker, b"");
+                path.file_name().is_some_and(|name| {
+                    self.services.platform.open_meeting(&name.to_string_lossy())
+                })
+            }
+            _ => false,
+        };
+        if opened {
+            (self.ui)(CopilotEvent::NotesOpened);
+        }
         let summary = self.summarize();
         let saved = if summary.is_some() || saved.is_err() {
             self.save_notes(summary.as_deref())
         } else {
             saved
         };
+        if let Some(marker) = &marker {
+            let _ = std::fs::remove_file(marker);
+        }
         match saved {
             Ok(path) => {
                 tracing::info!(path = %path.display(), summary = summary.is_some(), "meeting notes saved");
@@ -118,12 +143,8 @@ impl Engine {
                     .as_deref()
                     .map(|email| EmailDraft::from_follow_up(email, &self.notes_title()));
                 self.send_webhook(&path, summary.as_deref(), follow_up.as_deref());
-                // The finished meeting opens on the Meetings page, where its
-                // notes, its email, and sending it on are one click away.
-                let opened = !close_requested
-                    && path.file_name().is_some_and(|name| {
-                        self.services.platform.open_meeting(&name.to_string_lossy())
-                    });
+                // On the Meetings page its notes, its email, and sending it
+                // on are one click away.
                 if opened {
                     self.notes_path = Some(path);
                 } else {

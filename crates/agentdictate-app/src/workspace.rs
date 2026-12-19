@@ -613,6 +613,19 @@ impl WorkspaceClient {
     /// older response cannot overwrite a newer local snapshot.
     pub fn refresh(&self) -> Result<WorkspaceViewModel, WorkspaceError> {
         self.rescan_meetings()?;
+        // The meeting on the page may have gained its summary since it was
+        // opened: the copilot writes that after the meeting is shown.
+        if let Some(folder) = &self.meetings_dir {
+            let open = self
+                .lock_state()?
+                .meetings
+                .selected
+                .as_ref()
+                .map(|selected| selected.id.clone());
+            if let Some(detail) = open.and_then(|id| self.meeting_detail(folder, &id)) {
+                self.lock_state()?.meetings.selected = Some(detail);
+            }
+        }
         let needs_history_refresh = {
             let state = self
                 .state
@@ -761,6 +774,12 @@ impl WorkspaceClient {
         let mut watcher =
             DatabaseChangeWatcher::with_catalog(database_file.as_ref(), catalog_file.as_ref())?;
         watcher.add_file(&self.runtime_directory.join(crate::OVERLAY_HEALTH_FILE))?;
+        // A meeting's notes change after it is opened here: its summary is
+        // written into them a little later.
+        #[cfg(windows)]
+        if let Some(folder) = &self.meetings_dir {
+            watcher.add_directory(folder)?;
+        }
         self.watch_changes(watcher)
     }
 
@@ -1084,6 +1103,41 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn the_open_meeting_is_read_again_when_its_notes_change() {
+        let folder = tempdir().unwrap();
+        let id = "2026-10-13 0900 Pilot.md".to_owned();
+        let notes = folder.path().join(&id);
+        std::fs::write(
+            &notes,
+            "# Pilot\n\n## Transcript\n\n**[0:01] Them:** Hello\n",
+        )
+        .unwrap();
+        let client =
+            WorkspaceClient::new(folder.path().join("runtime"), WorkspaceSnapshot::default())
+                .with_meetings_dir(folder.path().to_path_buf());
+        // The meeting opens as it ends, while its summary is being written.
+        let marker = crate::meetings::summary_marker(&notes);
+        std::fs::write(&marker, b"").unwrap();
+        let opened = client.perform(WorkspaceAction::OpenMeeting { id }).unwrap();
+        let selected = opened.meetings.selected.unwrap();
+        assert!(selected.summary_pending);
+        assert!(selected.summary.is_empty());
+        // The copilot writes the summary into the notes and takes its
+        // marker away; a refresh, which the folder's change causes, shows it.
+        // No daemon answers here, and the page is read again regardless.
+        std::fs::write(
+            &notes,
+            "# Pilot\n\n## Summary\n\nAgreed on a pilot.\n\n## Transcript\n\n**[0:01] Them:** Hello\n",
+        )
+        .unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        let _ = client.refresh();
+        let selected = client.view_model().unwrap().meetings.selected.unwrap();
+        assert!(!selected.summary_pending);
+        assert!(selected.summary.contains("Agreed on a pilot"));
+    }
 
     #[test]
     fn deleting_a_meeting_removes_its_notes_and_closes_it() {

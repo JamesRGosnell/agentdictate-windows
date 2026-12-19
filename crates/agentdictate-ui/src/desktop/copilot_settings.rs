@@ -1018,18 +1018,16 @@ pub(super) fn section(
     // The one choice that changes the copilot most, first and on its own.
     let ask_keys = shortcut_text(&settings.shortcuts.assist_labels());
     let ask_mode_detail = if ask_keys.is_empty() {
-        "Answers only when you click Ask AI. Fastest, since nothing waits for them to stop talking."
+        "A line to say only when you click the orb on the bar. Hints still show by themselves."
             .to_owned()
     } else {
-        format!(
-            "Answers only when you press {ask_keys} or Ask AI. Fastest, \
-             since nothing waits for them to stop talking."
-        )
+        format!("A line to say only when you press {ask_keys}. Hints still show by themselves.")
     };
     let answer_mode = settings_section(
         "settings-group-copilot-mode",
         "Meeting Copilot",
-        "Answers questions during your calls. Changes apply when your next meeting starts.",
+        "A small bar for your calls: hints when a glance would help, a line to say when you \
+         want one, and the notes afterwards. Changes apply when your next meeting starts.",
         false,
         theme,
     )
@@ -1038,7 +1036,7 @@ pub(super) fn section(
             .pb_2()
             .text_sm()
             .font_weight(gpui::FontWeight::MEDIUM)
-            .child("When to answer"),
+            .child("When to write a line to say"),
     )
     .child(
         h_flex()
@@ -1048,7 +1046,8 @@ pub(super) fn section(
             .child(answer_mode_card(
                 "copilot-settings-answer-mode-auto",
                 "Automatically",
-                "Answers appear by themselves when the other side asks you something.".to_owned(),
+                "A line to say appears by itself when the other side asks you something."
+                    .to_owned(),
                 settings.auto_answer,
                 true,
                 theme,
@@ -1409,8 +1408,8 @@ pub(super) fn section(
             advanced_group("copilot-settings-advanced-shortcuts", "Shortcuts", theme)
                 .child(copilot_shortcut_row(
                     CopilotShortcutSlot::Assist,
-                    "Ask AI shortcut",
-                    "Triggers an answer from your screen and the conversation",
+                    "Line to say shortcut",
+                    "Writes what to say now, from the conversation and your screen",
                     &settings.shortcuts,
                     capturing_shortcut,
                     shortcut_capture_error.as_deref(),

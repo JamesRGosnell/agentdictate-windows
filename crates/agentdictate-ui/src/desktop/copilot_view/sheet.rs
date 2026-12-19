@@ -145,16 +145,18 @@ impl CopilotWindow {
             .child(
                 v_flex()
                     .gap(px(8.))
-                    .child(section_label("When to answer"))
+                    .child(section_label("When to write a line to say"))
                     .child(
-                        h_flex()
+                        // A plain row stretches both cards to one height.
+                        div()
+                            .flex()
                             .w_full()
                             .flex_wrap()
                             .gap(px(8.))
                             .child(answer_mode(
                                 "copilot-answer-mode-auto",
                                 "Automatically",
-                                "Answers appear by themselves when the other side asks you something."
+                                "A line to say appears by itself when the other side asks you something."
                                     .to_owned(),
                                 true,
                                 cx,
@@ -163,11 +165,11 @@ impl CopilotWindow {
                                 "copilot-answer-mode-ask",
                                 "When I ask",
                                 if ask_keys.is_empty() {
-                                    "Answers only when you click Ask AI. Fastest, since nothing waits for them to stop talking."
+                                    "Only when you click the orb on the bar. Hints still show by themselves."
                                         .to_owned()
                                 } else {
                                     format!(
-                                        "Answers only when you press {ask_keys} or Ask AI. Fastest, since nothing waits for them to stop talking."
+                                        "Only when you press {ask_keys}. Hints still show by themselves."
                                     )
                                 },
                                 false,

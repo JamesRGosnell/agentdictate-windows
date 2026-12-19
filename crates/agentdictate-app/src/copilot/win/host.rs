@@ -308,6 +308,23 @@ impl CopilotWindowHost for Win32CopilotHost {
         }
     }
 
+    fn mouse_left(&self) {
+        // GPUI keeps the last place it saw the mouse. A move to just outside
+        // the client area updates it; the leave that Windows sends straight
+        // after, the mouse not being over the window, ends the tracking this
+        // move starts.
+        const OUTSIDE: LPARAM = -1;
+        unsafe {
+            // Going from a button onto the part of the bar that drags the
+            // window also counts as leaving: the mouse is still here then.
+            let mut cursor = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut cursor) != 0 && WindowFromPoint(cursor) == self.handle() {
+                return;
+            }
+            PostMessageW(self.handle(), WM_MOUSEMOVE, 0, OUTSIDE);
+        }
+    }
+
     fn set_capture_excluded(&self, excluded: bool) {
         let affinity = if excluded {
             WDA_EXCLUDEFROMCAPTURE

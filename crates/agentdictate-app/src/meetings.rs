@@ -33,11 +33,30 @@ pub(crate) fn scan(folder: &Path) -> Vec<MeetingNoteViewModel> {
 
 /// One saved meeting's notes, or `None` when the file is gone.
 pub(crate) fn open(folder: &Path, id: &str) -> Option<MeetingDetailViewModel> {
-    let markdown = std::fs::read_to_string(note_path(folder, id)?).ok()?;
-    Some(MeetingDetailViewModel::from_notes(
-        id,
-        parse_meeting_notes(&markdown),
-    ))
+    let path = note_path(folder, id)?;
+    let markdown = std::fs::read_to_string(&path).ok()?;
+    let mut detail = MeetingDetailViewModel::from_notes(id, parse_meeting_notes(&markdown));
+    detail.summary_pending = summary_is_being_written(&path);
+    Some(detail)
+}
+
+/// How long a meeting's summary is believed to be on its way. The copilot
+/// gives up on it sooner; one that was killed leaves its marker behind.
+const SUMMARY_WAIT: std::time::Duration = std::time::Duration::from_secs(4 * 60);
+
+/// The file beside a meeting's notes that says its summary is being
+/// written. The copilot makes it as it opens the meeting on the Meetings
+/// page and takes it away once the summary is in the notes.
+pub(crate) fn summary_marker(notes: &Path) -> PathBuf {
+    let mut name = notes.file_name().unwrap_or_default().to_os_string();
+    name.push(".writing");
+    notes.with_file_name(name)
+}
+
+fn summary_is_being_written(notes: &Path) -> bool {
+    std::fs::metadata(summary_marker(notes))
+        .and_then(|marker| marker.modified())
+        .is_ok_and(|written| written.elapsed().is_ok_and(|age| age < SUMMARY_WAIT))
 }
 
 /// A saved meeting's follow-up email as a draft, or `None` when the meeting
@@ -246,6 +265,27 @@ mod tests {
             &[],
         );
         std::fs::write(folder.join(name), markdown).unwrap();
+    }
+
+    #[test]
+    fn a_meeting_whose_summary_is_on_its_way_says_so_until_it_arrives() {
+        let folder = tempfile::tempdir().unwrap();
+        let id = "2026-10-13 0900 Pilot planning.md";
+        save(folder.path(), id, "Pilot planning", None);
+        assert!(!open(folder.path(), id).unwrap().summary_pending);
+        // The copilot marks the notes as it opens them on the page.
+        let marker = summary_marker(&folder.path().join(id));
+        std::fs::write(&marker, b"").unwrap();
+        let pending = open(folder.path(), id).unwrap();
+        assert!(pending.summary_pending);
+        // Nothing is sent on or written again until the summary is in.
+        assert!(!pending.can_write_email());
+        // The marker is not a meeting.
+        assert_eq!(scan(folder.path()).len(), 1);
+        std::fs::remove_file(&marker).unwrap();
+        let ready = open(folder.path(), id).unwrap();
+        assert!(!ready.summary_pending);
+        assert!(ready.can_write_email());
     }
 
     #[test]

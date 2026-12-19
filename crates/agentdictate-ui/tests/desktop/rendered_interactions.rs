@@ -1181,6 +1181,7 @@ fn meetings_model(selected: bool) -> ShellViewModel {
         my_notes: "- [1:05] they renew in March".to_owned(),
         scorecard: "- **You spoke:** 42% of the words (420 of 1000)".to_owned(),
         leadlord_ready: false,
+        summary_pending: false,
     });
     ShellViewModel::from_snapshot(
         Route::Meetings,
@@ -1483,6 +1484,35 @@ fn a_meeting_goes_to_leadlord_only_once_confirmed(cx: &mut TestAppContext) {
         [WorkspaceAction::SendMeetingToLeadlord { id }]
     );
     assert!(harness.has("meetings-feedback"));
+}
+
+#[gpui::test]
+fn a_meeting_that_just_ended_shows_its_transcript_while_the_summary_is_written(
+    cx: &mut TestAppContext,
+) {
+    let send = "meetings-send-leadlord-2026-10-13 0900 Pilot planning.md";
+    let mut model = meetings_model(true);
+    {
+        let meeting = model.workspace.meetings.selected.as_mut().unwrap();
+        meeting.leadlord_ready = true;
+        meeting.summary_pending = true;
+        meeting.summary.clear();
+        meeting.follow_up = None;
+    }
+    let workspace = model.workspace.clone();
+    let mut harness = Harness::open_model_with_actions(
+        cx,
+        size(px(1_100.), px(780.)),
+        model,
+        Arc::new(move |_| Ok(workspace.clone())),
+    );
+    // What can be read is there; what is on its way says so, and nothing is
+    // sent on or written again before it arrives.
+    assert!(harness.has("meetings-summary-pending"));
+    assert!(harness.has("meetings-transcript"));
+    assert!(!harness.has("meetings-summary"));
+    assert!(!harness.has(send));
+    assert!(!harness.has("meetings-write-email-2026-10-13 0900 Pilot planning.md"));
 }
 
 #[gpui::test]

@@ -2,23 +2,35 @@
 
 use std::time::{Duration, Instant};
 
-use agentdictate_core::{
-    AnswerStatus, CopilotAction, CopilotHint, Grounding, HintKind, ListenState,
-};
+use agentdictate_core::{AnswerStatus, CopilotAction, CopilotHint, HintKind, ListenState};
 use gpui::{
     Animation, AnimationExt, AnyElement, ClickEvent, Context, Div, FontWeight, HighlightStyle,
-    IntoElement, StyledText, Window, WindowControlArea, div, ease_out_quint, prelude::*, px,
+    IntoElement, Stateful, StyledText, Window, WindowControlArea, div, ease_out_quint, prelude::*,
+    px, relative,
 };
 use gpui_component::{h_flex, v_flex};
 
 use crate::copilot::{AnswerCardModel, COPILOT_BAR_HEIGHT, COPILOT_TOP_MARGIN, COPILOT_WIDTH};
 
 use super::style::{
-    ACCENT, ACCENT_SOFT, BORDER, DANGER, DIM, GLASS, MORPH, MUTED, PILL_HEIGHT, PROMPTER_HEIGHT,
-    PROMPTER_RADIUS, SHADOW_MARGIN, TEXT, WARNING, bar_button, color, divider, grounding_mark,
-    icon, icon_button, keycaps, pulse, shape_probe,
+    ACCENT, ACCENT_SOFT, BORDER, CAPTION_GAP, CAPTION_GLASS, CAPTION_HEIGHT, DANGER, DIM, GLASS,
+    ME, MORPH, MUTED, PILL_HEIGHT, PROMPTER_HEIGHT, PROMPTER_RADIUS, SHADOW_MARGIN, TEXT, WARNING,
+    bar_button, caption_probe, color, divider, grounding_mark, icon, icon_button, keycaps, pulse,
+    shape_probe,
 };
 use super::{CopilotWindow, Tab};
+
+/// A control on the bar at rest, named under the bar while the mouse is on
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BarControl {
+    Listen,
+    Plan,
+    Assist,
+    Panel,
+    Hide,
+    End,
+}
 
 /// A few words for the bar about a lasting problem; the panel shows the
 /// full message.
@@ -37,14 +49,22 @@ fn problem_label(problem: &str) -> &'static str {
 
 impl CopilotWindow {
     fn render_controls(&mut self, cx: &mut Context<Self>) -> Div {
-        let shortcuts = self.model.shortcuts.clone();
         let listening = self.model.listen == ListenState::Listening;
-        let levels: Vec<f32> = self
+        // The meter says whose voice it hears: theirs in the accent, the
+        // user's in the blue the transcript gives them. Seeing their color
+        // move is how the user knows the other side is being heard.
+        let levels: Vec<(f32, u32)> = self
             .model
             .levels_me
             .iter()
             .zip(&self.model.levels_them)
-            .map(|(me, them)| me.max(*them))
+            .map(|(me, them)| {
+                if me > them {
+                    (*me, ME)
+                } else {
+                    (*them, ACCENT)
+                }
+            })
             .collect();
         let problem = self.model.problem.clone();
         let listen_content: AnyElement =
@@ -76,12 +96,12 @@ impl CopilotWindow {
                             }]),
                     )
                     .child(h_flex().h(px(14.)).gap(px(2.)).items_center().children(
-                        levels.iter().map(|level| {
+                        levels.iter().map(|(level, tint)| {
                             div()
                                 .w(px(2.))
                                 .h(px(3. + 11. * level))
                                 .rounded_full()
-                                .bg(color(ACCENT).opacity(0.35 + 0.65 * level))
+                                .bg(color(*tint).opacity(0.35 + 0.65 * level))
                         }),
                     ))
                     .child(
@@ -132,174 +152,256 @@ impl CopilotWindow {
         let panel_open = self.panel_open;
         let questions = self.model.plan.as_ref().map(|plan| plan.progress());
         let left = self.model.questions_left();
-        // When answers come only on request, Ask AI is tinted as the way to
-        // get one.
+        // When answers come only on request, the line to say is tinted as
+        // the way to get one.
         let on_demand = !self.model.settings.auto_answer;
+        // The orb is the copilot: clicking it asks for the line to say.
+        let assist = div()
+            .debug_selector(|| "copilot-assist".to_owned())
+            .id("copilot-assist")
+            .occlude()
+            .size(px(30.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .hover(|style| style.bg(color(ACCENT_SOFT)))
+            .when(on_demand, |button| {
+                button.child(
+                    div()
+                        .debug_selector(|| "copilot-assist-on-demand".to_owned())
+                        .size(px(0.)),
+                )
+            })
+            .child(
+                div()
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(gpui::linear_gradient(
+                        135.,
+                        gpui::linear_color_stop(color(0xf3c4a9ff), 0.),
+                        gpui::linear_color_stop(color(0xd9826aff), 1.),
+                    ))
+                    .child(icon("sparkles", 12., 0x1a1110ff)),
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                // Once a control is used, its name has done its job.
+                this.caption = None;
+                this.act(CopilotAction::Assist);
+                cx.notify();
+            }));
+        // While it listens, the status is where the bar is held to move it:
+        // a click there must never stop the listening by accident. Pausing
+        // is in the panel. Once it is not listening, the status is the
+        // button that starts it again.
+        let listen = if listening || self.model.listen == ListenState::Starting {
+            div()
+                .debug_selector(|| "copilot-listen".to_owned())
+                .id("copilot-listen")
+                .h(px(30.))
+                .px(px(8.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .rounded(px(15.))
+                .cursor_move()
+                .window_control_area(WindowControlArea::Drag)
+                .when(listening, |status| status.bg(color(0xffffff0a)))
+                .child(listen_content)
+        } else {
+            bar_button("copilot-listen")
+                .bg(color(ACCENT_SOFT))
+                .child(listen_content)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                    this.act(CopilotAction::ToggleListening);
+                }))
+        };
+        let plan = questions.map(|(done, total)| {
+            let button = bar_button("copilot-plan-progress")
+                .child(icon(
+                    "check",
+                    12.,
+                    if done == total { ACCENT } else { MUTED },
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(color(MUTED))
+                        .child(format!("{done}/{total}")),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.caption = None;
+                    this.open_panel();
+                    cx.notify();
+                }));
+            self.captioned(button, BarControl::Plan, cx)
+        });
+        // The bar at rest is what is happening and four things to do, each
+        // an icon: its name and shortcut show under the bar while the mouse
+        // is on it, so nothing is spelled out for the whole meeting.
+        let panel = icon_button(
+            "copilot-panel",
+            if panel_open {
+                "chevron-up"
+            } else {
+                "chevron-down"
+            },
+            if panel_open { TEXT } else { MUTED },
+        )
+        .when(panel_open, |button| button.bg(color(0xffffff14)))
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.caption = None;
+            this.panel_open = !this.panel_open;
+            if !this.panel_open {
+                this.settings_open = false;
+                this.close_alert();
+                this.stop_typing(true, cx);
+            }
+            cx.notify();
+        }));
+        let hide = icon_button("copilot-hide", "eye-off", MUTED).on_click(cx.listener(
+            |this, _: &ClickEvent, _, cx| {
+                this.caption = None;
+                this.set_visible(false, cx);
+                cx.notify();
+            },
+        ));
+        let end = if self.end_armed_at.is_some() {
+            // A second click within END_CONFIRM ends the meeting, so a
+            // stray click never throws a meeting away.
+            bar_button("copilot-end")
+                .text_size(px(12.))
+                .text_color(color(DANGER))
+                .bg(color(0xf8717122))
+                .child(icon("square", 10., DANGER))
+                .child(match left {
+                    0 => "End meeting?".to_owned(),
+                    1 => "1 question open. End?".to_owned(),
+                    left => format!("{left} questions open. End?"),
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.end_meeting(cx);
+                    cx.notify();
+                }))
+        } else {
+            icon_button("copilot-end", "square", MUTED).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.end_armed_at = Some(Instant::now());
+                    this.caption = None;
+                    cx.notify();
+                },
+            ))
+        };
         h_flex()
             .flex_none()
             .px(px(4.))
             .gap(px(1.))
             .items_center()
-            .child(
-                div()
-                    .id("copilot-grip")
-                    .size(px(30.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .cursor_move()
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        div()
-                            .size(px(22.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(gpui::linear_gradient(
-                                135.,
-                                gpui::linear_color_stop(color(0xf3c4a9ff), 0.),
-                                gpui::linear_color_stop(color(0xd9826aff), 1.),
-                            ))
-                            .child(icon("sparkles", 12., 0x1a1110ff)),
-                    ),
-            )
-            .child(
-                bar_button("copilot-listen")
-                    .when(listening, |button| button.bg(color(0xffffff0a)))
-                    .child(listen_content)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, _| {
-                        this.act(CopilotAction::ToggleListening);
-                    })),
-            )
-            .when_some(questions, |controls, (done, total)| {
-                controls.child(
-                    bar_button("copilot-plan-progress")
-                        .debug_selector(|| "copilot-plan-progress".to_owned())
-                        .child(icon(
-                            "check",
-                            12.,
-                            if done == total { ACCENT } else { MUTED },
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(color(MUTED))
-                                .child(format!("{done}/{total}")),
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.open_panel();
-                            cx.notify();
-                        })),
-                )
-            })
+            .child(self.captioned(assist, BarControl::Assist, cx))
+            .child(self.captioned(listen, BarControl::Listen, cx))
+            .children(plan)
             .child(divider())
-            .child(
-                bar_button("copilot-assist")
-                    .when(on_demand, |button| button.bg(color(ACCENT_SOFT)))
-                    .child(icon("sparkles", 13., ACCENT))
-                    .child(
-                        div()
-                            .when(on_demand, |label| {
-                                label.debug_selector(|| "copilot-assist-on-demand".to_owned())
-                            })
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Ask AI"),
-                    )
-                    .when(!shortcuts.assist.is_empty(), |button| {
-                        button.child(keycaps(&shortcuts.assist))
-                    })
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.act(CopilotAction::Assist);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                bar_button("copilot-hide")
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(color(MUTED))
-                            .child("Hide"),
-                    )
-                    .when(!shortcuts.toggle.is_empty(), |button| {
-                        button.child(keycaps(&shortcuts.toggle))
-                    })
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.set_visible(false, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(divider())
-            .child(
-                icon_button(
-                    "copilot-panel",
-                    if panel_open {
-                        "chevron-up"
-                    } else {
-                        "chevron-down"
-                    },
-                    MUTED,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.panel_open = !this.panel_open;
-                    if !this.panel_open {
-                        this.close_alert();
-                        this.stop_typing(true, cx);
+            .child(self.captioned(panel, BarControl::Panel, cx))
+            .child(self.captioned(hide, BarControl::Hide, cx))
+            .child(self.captioned(end, BarControl::End, cx))
+    }
+
+    /// Shows what a bar control does while the mouse is on it.
+    fn captioned(
+        &self,
+        control: Stateful<Div>,
+        what: BarControl,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        control.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered {
+                this.caption = Some(what);
+            } else if this.caption == Some(what) {
+                this.caption = None;
+            }
+            cx.notify();
+        }))
+    }
+
+    /// The name and shortcut of the bar control under the mouse.
+    fn caption_text(&self, what: BarControl) -> (String, Vec<String>) {
+        let shortcuts = &self.model.shortcuts;
+        match what {
+            BarControl::Listen => (
+                match &self.model.listen {
+                    ListenState::Listening if self.model.problem.is_some() => {
+                        self.model.problem.clone().unwrap_or_default()
                     }
-                    cx.notify();
-                })),
-            )
-            .child(
-                icon_button(
-                    "copilot-settings",
-                    "sliders",
-                    if self.settings_open { ACCENT } else { MUTED },
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.settings_open = !this.settings_open;
-                    this.panel_open = true;
-                    if this.settings_open {
-                        this.load_text_settings(window, cx);
-                    } else {
-                        this.stop_typing(true, cx);
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(if self.end_armed_at.is_some() {
-                // A second click within END_CONFIRM ends the meeting, so a
-                // stray click on the X never throws a meeting away.
-                bar_button("copilot-end")
-                    .text_size(px(12.))
-                    .text_color(color(DANGER))
-                    .bg(color(0xf8717122))
-                    .child(icon("x", 12., DANGER))
-                    .child(match left {
-                        0 => "End meeting?".to_owned(),
-                        1 => "1 question open. End?".to_owned(),
-                        left => format!("{left} questions open. End?"),
-                    })
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.end_armed_at = None;
-                        this.act(CopilotAction::End);
-                        this.stop_typing(true, cx);
-                        // The bar goes at once; notes finish out of sight and
-                        // land on the Meetings page.
-                        this.set_visible(false, cx);
-                        cx.notify();
-                    }))
-            } else {
-                icon_button("copilot-end", "x", MUTED).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.end_armed_at = Some(Instant::now());
-                        cx.notify();
-                    },
-                ))
-            })
+                    ListenState::Listening => "Hearing them and you. Drag to move".into(),
+                    ListenState::Starting => "Connecting to your audio".into(),
+                    ListenState::Paused => "Paused. Click to listen again".into(),
+                    ListenState::Unavailable(message) => message.clone(),
+                },
+                Vec::new(),
+            ),
+            BarControl::Plan => ("Your prepared questions".into(), Vec::new()),
+            BarControl::Assist => ("Line to say".into(), shortcuts.assist.clone()),
+            BarControl::Panel if self.panel_open => ("Close".into(), Vec::new()),
+            BarControl::Panel => ("Ask, transcript, settings".into(), shortcuts.ask.clone()),
+            BarControl::Hide => ("Hide".into(), shortcuts.toggle.clone()),
+            BarControl::End if self.end_armed_at.is_some() => {
+                ("Click again to end and write the notes".into(), Vec::new())
+            }
+            BarControl::End => ("End meeting".into(), Vec::new()),
+        }
+    }
+
+    /// A small label under the bar for the control the mouse is on. It sits
+    /// in the bar's own shadow margin, so the window does not grow for it.
+    pub(super) fn render_caption(&mut self) -> Option<impl IntoElement + use<>> {
+        let what = self.caption?;
+        let (label, keys) = self.caption_text(what);
+        let chip = h_flex()
+            .debug_selector(|| "copilot-caption".to_owned())
+            .relative()
+            .h(px(CAPTION_HEIGHT))
+            .max_w(px(COPILOT_WIDTH - 2.0 * SHADOW_MARGIN))
+            .px(px(8.))
+            .gap(px(6.))
+            .items_center()
+            .rounded(px(CAPTION_HEIGHT / 2.0))
+            .bg(color(CAPTION_GLASS))
+            .border_1()
+            .border_color(color(BORDER))
+            .text_size(px(11.))
+            .text_color(color(MUTED))
+            .child(div().overflow_hidden().whitespace_nowrap().child(label))
+            .when(!keys.is_empty(), |chip| chip.child(keycaps(&keys)))
+            .child(caption_probe(&self.shape, &self.host));
+        Some(
+            h_flex()
+                .absolute()
+                .top(px(COPILOT_TOP_MARGIN + PILL_HEIGHT + CAPTION_GAP))
+                .left_0()
+                .right_0()
+                .justify_center()
+                .child(chip),
+        )
+    }
+
+    /// Ends the meeting. The bar goes straight to saying the notes are
+    /// being written, without leaving the screen first.
+    fn end_meeting(&mut self, cx: &mut Context<Self>) {
+        self.end_armed_at = None;
+        self.caption = None;
+        self.act(CopilotAction::End);
+        self.stop_typing(true, cx);
+        self.panel_open = false;
+        self.settings_open = false;
+        self.prompting = None;
+        self.morph = None;
+        self.clear_hint();
+        self.model.ending = true;
     }
 
     /// The bar: its controls or, while there is one, the line to say.
@@ -364,13 +466,20 @@ impl CopilotWindow {
             }])
             .child(content)
             .child(shape_probe(&self.shape, &self.host, false));
+        // Only the controls have names to show; a line or a hint says what
+        // it is.
+        let caption = (!prompting && !hinting && self.morph.is_none())
+            .then(|| self.render_caption())
+            .flatten();
         h_flex()
+            .relative()
             .w_full()
             .min_h(px(COPILOT_BAR_HEIGHT))
             .pt(px(COPILOT_TOP_MARGIN))
             .items_start()
             .justify_center()
             .child(bar)
+            .children(caption.map(gpui::deferred))
     }
 
     /// One short line the bar shows by itself: what a term means, a fact,
@@ -391,18 +500,41 @@ impl CopilotWindow {
         let keys = (hint.kind != HintKind::Term)
             .then(|| self.model.shortcuts.assist.clone())
             .filter(|keys| !keys.is_empty());
-        let source = hint.grounding.map(|grounding| match grounding {
-            Grounding::Mine => ("check", ACCENT),
-            Grounding::General => ("globe", DIM),
-        });
+        let source = hint.grounding;
+        let left = self.hint_time_left();
         h_flex()
             .debug_selector(|| "copilot-hint".to_owned())
+            .id("copilot-hint")
+            .relative()
             .h_full()
             .min_w_0()
             .pl(px(12.))
             .pr(px(4.))
             .gap(px(8.))
             .items_center()
+            // Reading it keeps it: the hint stays while the mouse is on it.
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.hold_hint(*hovered);
+                cx.notify();
+            }))
+            // How long it has left, along the bar's lower edge between its
+            // round ends.
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(px(PILL_HEIGHT / 2.0))
+                    .right(px(PILL_HEIGHT / 2.0))
+                    .h(px(2.))
+                    .child(
+                        div()
+                            .debug_selector(|| "copilot-hint-time".to_owned())
+                            .h_full()
+                            .w(relative(left))
+                            .rounded_full()
+                            .bg(color(tint).opacity(0.55)),
+                    ),
+            )
             .child(icon(glyph, 13., tint))
             .when(!hint.label.is_empty(), |row| {
                 row.child(
@@ -426,18 +558,28 @@ impl CopilotWindow {
                     .font_weight(FontWeight::MEDIUM)
                     .child(hint.text.clone()),
             )
-            .when_some(source, |row, (glyph, tint)| {
+            // Where a fact comes from is what makes it safe to say, so it
+            // is said in words.
+            .when_some(source, |row, grounding| {
                 row.child(
                     div()
                         .debug_selector(|| "copilot-hint-source".to_owned())
                         .flex_none()
-                        .child(icon(glyph, 11., tint)),
+                        .text_size(px(11.))
+                        .child(grounding_mark(grounding)),
                 )
             })
             .when_some(keys, |row, keys| {
                 row.child(
                     bar_button("copilot-hint-say")
                         .h(px(26.))
+                        .bg(color(0xffffff0a))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(color(MUTED))
+                                .child("Say it"),
+                        )
                         .child(keycaps(&keys))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.act(CopilotAction::Assist);
@@ -456,13 +598,17 @@ impl CopilotWindow {
     }
 
     /// The bar while a finished meeting's notes are written.
-    pub(super) fn render_writing_pill(&mut self) -> impl IntoElement + use<> {
+    pub(super) fn render_writing_pill(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let pill = h_flex()
             .debug_selector(|| "copilot-writing-notes".to_owned())
             .id("copilot-writing-notes")
             .relative()
             .h(px(PILL_HEIGHT))
-            .px(px(14.))
+            .pl(px(14.))
+            .pr(px(4.))
             .gap(px(8.))
             .items_center()
             .rounded(px(PILL_HEIGHT / 2.0))
@@ -480,7 +626,16 @@ impl CopilotWindow {
                 div()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .child("Writing your notes\u{2026}"),
+                    .child("Saving your meeting\u{2026}"),
+            )
+            // Putting it away loses nothing: the notes still open.
+            .child(
+                icon_button("copilot-writing-hide", "x", MUTED)
+                    .size(px(26.))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.set_visible(false, cx);
+                        cx.notify();
+                    })),
             )
             .child(shape_probe(&self.shape, &self.host, false));
         h_flex()
@@ -651,10 +806,15 @@ impl CopilotWindow {
                             .child(
                                 bar_button("copilot-more")
                                     .h(px(26.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(color(MUTED))
+                                            .child("More"),
+                                    )
                                     .when(!self.model.shortcuts.assist.is_empty(), |button| {
                                         button.child(keycaps(&self.model.shortcuts.assist))
                                     })
-                                    .child(icon("chevron-down", 13., MUTED))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.panel_open = true;
                                         this.tab = Tab::Live;

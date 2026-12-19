@@ -116,6 +116,12 @@ impl MeetingNoteViewModel {
     pub fn metadata(&self) -> String {
         metadata(&self.started, &self.duration)
     }
+
+    /// When the meeting was and how long, as a person would say it.
+    #[must_use]
+    pub fn when(&self) -> String {
+        friendly_when(&self.started, &self.duration)
+    }
 }
 
 /// An opened meeting: its notes in Markdown sections.
@@ -139,6 +145,9 @@ pub struct MeetingDetailViewModel {
     pub scorecard: String,
     /// Leadlord is set up, so this meeting can be sent to it.
     pub leadlord_ready: bool,
+    /// The meeting has just ended: its summary and email are being written
+    /// and will appear here.
+    pub summary_pending: bool,
 }
 
 impl MeetingDetailViewModel {
@@ -158,6 +167,7 @@ impl MeetingDetailViewModel {
             my_notes: notes.my_notes,
             scorecard: notes.scorecard,
             leadlord_ready: false,
+            summary_pending: false,
         }
     }
 
@@ -165,14 +175,15 @@ impl MeetingDetailViewModel {
     /// something was said.
     #[must_use]
     pub fn can_send_to_leadlord(&self) -> bool {
-        self.leadlord_ready && self.transcript.contains("**[")
+        // It is sent whole, so not before its summary is written.
+        self.leadlord_ready && !self.summary_pending && self.transcript.contains("**[")
     }
 
     /// Whether an email can be written for this meeting: it has none yet,
     /// and something was said in it.
     #[must_use]
     pub fn can_write_email(&self) -> bool {
-        self.follow_up.is_none() && self.transcript.contains("**[")
+        self.follow_up.is_none() && !self.summary_pending && self.transcript.contains("**[")
     }
 
     /// The meeting without its transcript, as Markdown to paste into a
@@ -208,6 +219,196 @@ impl MeetingDetailViewModel {
     pub fn metadata(&self) -> String {
         metadata(&self.started, &self.duration)
     }
+
+    /// When the meeting was and how long, as a person would say it.
+    #[must_use]
+    pub fn when(&self) -> String {
+        friendly_when(&self.started, &self.duration)
+    }
+
+    /// The summary as its opening and the headed parts after it.
+    #[must_use]
+    pub fn summary_sections(&self) -> Vec<NotesSection> {
+        notes_sections(&self.summary)
+    }
+
+    /// The transcript line by line, or nothing when it is not in the shape
+    /// the copilot saves.
+    #[must_use]
+    pub fn transcript_rows(&self) -> Vec<TranscriptRow> {
+        transcript_rows(&self.transcript)
+    }
+}
+
+/// A part of a meeting's summary: what comes under one heading, or the
+/// opening before the first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotesSection {
+    pub heading: Option<String>,
+    /// Markdown.
+    pub body: String,
+}
+
+/// One saved transcript line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptRow {
+    /// "4:07", into the meeting.
+    pub time: String,
+    pub speaker: String,
+    pub text: String,
+    /// The user said it.
+    pub mine: bool,
+}
+
+/// Splits notes at their headings: a `#` heading, or a line that is bold
+/// from end to end, which is how the summary is written.
+fn notes_sections(markdown: &str) -> Vec<NotesSection> {
+    let heading = |line: &str| -> Option<String> {
+        let line = line.trim();
+        let title = if let Some(rest) = line.strip_prefix('#') {
+            rest.trim_start_matches('#').trim()
+        } else {
+            let inner = line.strip_prefix("**")?.strip_suffix("**")?;
+            if inner.contains("**") {
+                return None;
+            }
+            inner.trim().trim_end_matches(':')
+        };
+        (!title.is_empty()).then(|| title.to_owned())
+    };
+    let mut sections: Vec<NotesSection> = Vec::new();
+    let mut current = NotesSection {
+        heading: None,
+        body: String::new(),
+    };
+    for line in markdown.lines() {
+        if let Some(title) = heading(line) {
+            if current.heading.is_some() || !current.body.trim().is_empty() {
+                sections.push(current);
+            }
+            current = NotesSection {
+                heading: Some(title),
+                body: String::new(),
+            };
+        } else {
+            current.body.push_str(line);
+            current.body.push('\n');
+        }
+    }
+    if current.heading.is_some() || !current.body.trim().is_empty() {
+        sections.push(current);
+    }
+    for section in &mut sections {
+        section.body = section.body.trim().to_owned();
+    }
+    sections
+}
+
+/// Reads `**[4:07] Name:** what they said` lines. Anything else means the
+/// transcript is not the copilot's, and is left to be shown as written.
+fn transcript_rows(markdown: &str) -> Vec<TranscriptRow> {
+    let mut rows: Vec<TranscriptRow> = Vec::new();
+    for line in markdown
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let parsed = line.strip_prefix("**[").and_then(|rest| {
+            let (time, rest) = rest.split_once("] ")?;
+            let (speaker, text) = rest.split_once(":**")?;
+            Some((time, speaker, text))
+        });
+        match parsed {
+            Some((time, speaker, text)) => {
+                let speaker = speaker.trim();
+                rows.push(TranscriptRow {
+                    time: time.trim().to_owned(),
+                    speaker: speaker.to_owned(),
+                    text: text.trim().to_owned(),
+                    mine: speaker.eq_ignore_ascii_case("you") || speaker.eq_ignore_ascii_case("me"),
+                });
+            }
+            // A line that wrapped belongs to the one before it.
+            None => match rows.last_mut() {
+                Some(row) => {
+                    row.text.push(' ');
+                    row.text.push_str(line);
+                }
+                None => return Vec::new(),
+            },
+        }
+    }
+    rows
+}
+
+/// "Tue, Oct 13 · 9:00 AM · 32 min" from "2026-10-13 09:00" and "32:14".
+/// What cannot be read is shown as it was written.
+fn friendly_when(started: &str, duration: &str) -> String {
+    let date = friendly_date(started.trim()).unwrap_or_else(|| started.trim().to_owned());
+    let length = friendly_duration(duration.trim()).unwrap_or_else(|| duration.trim().to_owned());
+    [date, length]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" \u{00b7} ")
+}
+
+fn friendly_date(started: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let (date, time) = match started.split_once(' ') {
+        Some((date, time)) => (date, Some(time.trim())),
+        None => (started, None),
+    };
+    let mut parts = date.split('-').map(|part| part.parse::<u32>().ok());
+    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Sakamoto's day of the week.
+    const OFFSETS: [u32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if month < 3 { year - 1 } else { year };
+    let weekday = (y + y / 4 - y / 100 + y / 400 + OFFSETS[month as usize - 1] + day) % 7;
+    let mut text = format!(
+        "{}, {} {day}",
+        DAYS[weekday as usize],
+        MONTHS[month as usize - 1]
+    );
+    if let Some((hour, minute)) = time.and_then(|time| time.split_once(':'))
+        && let (Ok(hour), Ok(minute)) = (hour.parse::<u32>(), minute.parse::<u32>())
+        && hour < 24
+        && minute < 60
+    {
+        let half = if hour < 12 { "AM" } else { "PM" };
+        let hour = match hour % 12 {
+            0 => 12,
+            hour => hour,
+        };
+        text.push_str(&format!(" \u{00b7} {hour}:{minute:02} {half}"));
+    }
+    Some(text)
+}
+
+/// "32 min" from "32:14", "1 h 5 min" from "1:05:10".
+fn friendly_duration(duration: &str) -> Option<String> {
+    let parts = duration
+        .split(':')
+        .map(|part| part.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let seconds = match parts.as_slice() {
+        [minutes, seconds] => minutes * 60 + seconds,
+        [hours, minutes, seconds] => hours * 3_600 + minutes * 60 + seconds,
+        _ => return None,
+    };
+    let minutes = (seconds + 30) / 60;
+    Some(match (minutes / 60, minutes % 60) {
+        (0, 0) => "under a minute".to_owned(),
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
+    })
 }
 
 /// The Meetings page: saved meetings newest first, and the one opened.
@@ -318,6 +519,68 @@ fn metadata(started: &str, duration: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_meeting_says_when_it_was_the_way_a_person_would() {
+        assert_eq!(
+            friendly_when("2026-10-13 09:00", "32:14"),
+            "Tue, Oct 13 \u{00b7} 9:00 AM \u{00b7} 32 min"
+        );
+        assert_eq!(
+            friendly_when("2026-12-18 15:05", "1:05:40"),
+            "Fri, Dec 18 \u{00b7} 3:05 PM \u{00b7} 1 h 6 min"
+        );
+        assert_eq!(
+            friendly_when("2026-01-01 00:30", "0:20"),
+            "Thu, Jan 1 \u{00b7} 12:30 AM \u{00b7} under a minute"
+        );
+        // What is not a date is left as written.
+        assert_eq!(friendly_when("last week", ""), "last week");
+        assert_eq!(friendly_when("", ""), "");
+    }
+
+    #[test]
+    fn a_summary_splits_at_its_bold_headings() {
+        let sections = notes_sections(
+            "Acme wants pricing.\n\n**Key points**\n- 200 seats: **$18**\n\n**Decisions:**\n- Pilot first\n\n## Next\nSend it.",
+        );
+        let shape: Vec<(Option<&str>, &str)> = sections
+            .iter()
+            .map(|section| (section.heading.as_deref(), section.body.as_str()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (None, "Acme wants pricing."),
+                (Some("Key points"), "- 200 seats: **$18**"),
+                (Some("Decisions"), "- Pilot first"),
+                (Some("Next"), "Send it."),
+            ]
+        );
+        // A line with bold words in it is not a heading.
+        assert_eq!(notes_sections("**Dana** said **yes**").len(), 1);
+        assert_eq!(notes_sections("**Dana** said **yes**")[0].heading, None);
+    }
+
+    #[test]
+    fn a_saved_transcript_is_read_line_by_line() {
+        let rows = transcript_rows(
+            "**[0:04] Dana Ruiz:** Thanks for making time.\n\n**[0:11] You:** Happy to.\nLet me start.",
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (
+                rows[0].time.as_str(),
+                rows[0].speaker.as_str(),
+                rows[0].mine
+            ),
+            ("0:04", "Dana Ruiz", false)
+        );
+        assert_eq!(rows[1].text, "Happy to. Let me start.");
+        assert!(rows[1].mine);
+        // Something else is shown as written.
+        assert!(transcript_rows("Just some notes.").is_empty());
+    }
 
     #[test]
     fn meetings_are_found_by_every_word_of_a_search() {

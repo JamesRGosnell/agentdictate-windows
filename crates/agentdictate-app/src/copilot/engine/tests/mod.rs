@@ -53,6 +53,16 @@ impl Platform for FakePlatform {
         OPENED.with(|opened| opened.borrow_mut().push(target.to_owned()));
     }
     fn open_meeting(&self, notes_file: &str) -> bool {
+        // What the page would find at the moment it opens.
+        if let Some(folder) = MEETINGS_DIR.with(|folder| folder.borrow().clone()) {
+            let notes = folder.join(notes_file);
+            MEETING_AS_OPENED.with(|seen| {
+                *seen.borrow_mut() = Some(AsOpened {
+                    notes: std::fs::read_to_string(&notes).unwrap_or_default(),
+                    marked: crate::meetings::summary_marker(&notes).exists(),
+                });
+            });
+        }
         MEETINGS_PAGE.with(|page| {
             page.borrow_mut()
                 .as_mut()
@@ -62,7 +72,20 @@ impl Platform for FakePlatform {
     }
 }
 
+/// A meeting's notes as the Meetings page found them when it was opened.
+struct AsOpened {
+    notes: String,
+    /// The marker saying the summary is on its way was beside them.
+    marked: bool,
+}
+
 thread_local! {
+    /// Where this test's meetings are saved, once it wants them looked at
+    /// as the Meetings page opens.
+    static MEETINGS_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+    static MEETING_AS_OPENED: std::cell::RefCell<Option<AsOpened>> =
+        const { std::cell::RefCell::new(None) };
     /// What the engine opened on this test's thread.
     static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The meetings opened on the Meetings page on this test's thread;

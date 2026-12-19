@@ -982,13 +982,23 @@ fn a_finished_meeting_opens_on_the_meetings_page_instead_of_a_wrap_up() {
     }
     super::MEETINGS_PAGE.with(|page| *page.borrow_mut() = Some(Vec::new()));
     let notes_dir = engine.services.notes_dir.clone();
+    super::MEETINGS_DIR.with(|folder| *folder.borrow_mut() = Some(notes_dir.clone()));
     // Nothing waits on the user: the session is over once the page is open.
     engine.finish(&incoming, true);
     let opened = super::MEETINGS_PAGE.with(|page| page.borrow_mut().take().unwrap());
     assert_eq!(opened.len(), 1);
     assert!(opened[0].ends_with(".md"));
     assert!(notes_dir.join(&opened[0]).is_file());
+    // The page opened with the transcript, before the summary was asked
+    // for, with a marker beside the notes saying it was on its way. The
+    // marker is gone once the notes are whole.
+    let seen = super::MEETING_AS_OPENED.with(|seen| seen.borrow_mut().take().unwrap());
+    assert!(seen.marked, "the summary was not marked as on its way");
+    assert!(seen.notes.contains("Can we start with a pilot?"));
+    assert!(!crate::meetings::summary_marker(&notes_dir.join(&opened[0])).exists());
     let events = events.lock().unwrap();
+    // The bar leaves as the page opens.
+    assert!(events.contains(&CopilotEvent::NotesOpened));
     assert!(
         !events
             .iter()

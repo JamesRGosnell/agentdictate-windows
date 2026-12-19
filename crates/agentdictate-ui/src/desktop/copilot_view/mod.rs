@@ -21,8 +21,8 @@ use agentdictate_core::{
     CopilotSettings, HintKind, ListenState, RewriteStyle, Speaker, format_offset,
 };
 use gpui::{
-    Context, Entity, IntoElement, KeyDownEvent, Render, ScrollHandle, Subscription, Window, div,
-    prelude::*, px,
+    Context, Entity, IntoElement, KeyDownEvent, MouseMoveEvent, Render, ScrollHandle, Subscription,
+    Window, div, prelude::*, px,
 };
 use gpui_component::input::{InputEvent, InputState};
 
@@ -56,6 +56,8 @@ const NOTICE_TTL: Duration = Duration::from_secs(4);
 const HINT_TTL: Duration = Duration::from_secs(9);
 /// An alert is rarer and matters more, so it waits a little longer.
 const ALERT_HINT_TTL: Duration = Duration::from_secs(14);
+/// How long a hint stays after the mouse that was holding it moves on.
+const HINT_GRACE: Duration = Duration::from_secs(3);
 
 /// An alert as the one line the bar shows for it.
 fn alert_hint(alert: &CopilotAlert) -> CopilotHint {
@@ -129,6 +131,14 @@ pub struct CopilotWindow {
     live_fit: Rc<Cell<LiveFit>>,
     /// The end button was clicked once; a second click ends the meeting.
     end_armed_at: Option<Instant>,
+    /// The bar control the mouse is on, named under the bar.
+    caption: Option<bar::BarControl>,
+    /// The mouse is on the hint, which stays while it is.
+    hint_held: bool,
+    /// The mouse was over the window when it was last drawn.
+    window_hovered: bool,
+    /// The host has been told the mouse left, and it has not come back.
+    mouse_told_outside: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -142,9 +152,7 @@ impl CopilotWindow {
     ) -> Self {
         let ask = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(
-                    "Ask anything, or type \u{201c}note: \u{2026}\u{201d} to keep something",
-                )
+                .placeholder("Ask anything, or \u{201c}note: \u{2026}\u{201d} to keep it")
                 .clean_on_escape()
         });
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Their name"));
@@ -217,6 +225,10 @@ impl CopilotWindow {
             shape: Rc::default(),
             live_fit: Rc::default(),
             end_armed_at: None,
+            caption: None,
+            hint_held: false,
+            window_hovered: false,
+            mouse_told_outside: false,
             _subscriptions: subscriptions,
         };
         view.load_text_settings(window, cx);
@@ -286,6 +298,18 @@ impl CopilotWindow {
 
     pub fn apply(&mut self, event: CopilotEvent, window: &mut Window, cx: &mut Context<Self>) {
         let event = match event {
+            // The meeting is on the Meetings page now; what is still being
+            // written arrives there.
+            CopilotEvent::NotesOpened => {
+                self.model.apply(event);
+                self.panel_open = false;
+                self.prompting = None;
+                self.clear_hint();
+                self.stop_typing(false, cx);
+                self.set_visible(false, cx);
+                cx.notify();
+                return;
+            }
             // A question nobody picked waits for a free bar: never over a
             // line being said, something being read, or a hidden copilot.
             CopilotEvent::PlanPrompt {
@@ -509,18 +533,51 @@ impl CopilotWindow {
             && self.model.notes_path.is_none()
     }
 
-    fn hint_expired(&self) -> bool {
-        let ttl = match self.model.hint.as_ref().map(|hint| hint.kind) {
+    fn hint_ttl(&self) -> Duration {
+        match self.model.hint.as_ref().map(|hint| hint.kind) {
             Some(HintKind::Alert) => ALERT_HINT_TTL,
             _ => HINT_TTL,
-        };
-        self.hint_shown.is_some_and(|shown| shown.elapsed() >= ttl)
+        }
+    }
+
+    fn hint_expired(&self) -> bool {
+        !self.hint_held
+            && self
+                .hint_shown
+                .is_some_and(|shown| shown.elapsed() >= self.hint_ttl())
+    }
+
+    /// The share of its time the hint on the bar still has, from 1 to 0.
+    fn hint_time_left(&self) -> f32 {
+        if self.hint_held {
+            return 1.0;
+        }
+        let ttl = self.hint_ttl().as_secs_f32();
+        self.hint_shown.map_or(0.0, |shown| {
+            (1.0 - shown.elapsed().as_secs_f32() / ttl).clamp(0.0, 1.0)
+        })
+    }
+
+    /// The mouse came onto the hint, or left it. A hint that was being read
+    /// gets a moment more once the mouse moves on.
+    fn hold_hint(&mut self, held: bool) {
+        if self.hint_held
+            && !held
+            && let Some(shown) = self.hint_shown
+        {
+            let latest = Instant::now()
+                .checked_sub(self.hint_ttl().saturating_sub(HINT_GRACE))
+                .unwrap_or(shown);
+            self.hint_shown = Some(shown.max(latest));
+        }
+        self.hint_held = held;
     }
 
     /// Takes the hint off the bar. An alert that had its glance is done
     /// with, unless the panel is showing it in full.
     fn clear_hint(&mut self) {
         self.hint_shown = None;
+        self.hint_held = false;
         if let Some(hint) = self.model.hint.take()
             && hint.kind == HintKind::Alert
             && !self.panel_open
@@ -694,6 +751,12 @@ impl CopilotWindow {
         cx.notify();
     }
 
+    /// Names the line-to-say button under the bar, as the mouse on it does.
+    pub fn show_assist_caption(&mut self, cx: &mut Context<Self>) {
+        self.caption = Some(bar::BarControl::Assist);
+        cx.notify();
+    }
+
     pub fn set_panel_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.panel_open = open;
         cx.notify();
@@ -719,21 +782,7 @@ impl CopilotWindow {
     }
 
     fn panel_height(&self) -> f32 {
-        let insights = &self.model.insights;
-        let first_run = !self.model.settings.onboarded
-            && !self.settings_open
-            && self.tab == Tab::Live
-            && !self.model.ending
-            && self.model.notes_path.is_none()
-            && self.model.answers.is_empty()
-            && self.model.plan.is_none()
-            && insights.topic.is_empty()
-            && insights.summary.is_empty()
-            && insights.question.is_none()
-            && insights.suggestions.is_empty();
-        if first_run {
-            220.0
-        } else if self.live_body_shown() {
+        if self.live_body_shown() {
             self.live_fit.get().height().unwrap_or(COPILOT_LIVE_HEIGHT)
         } else if self.settings_open
             || self.tab == Tab::Transcript
@@ -911,8 +960,25 @@ impl CopilotWindow {
     }
 }
 
+impl CopilotWindow {
+    /// The window hears that the mouse left it, but not where it went, so
+    /// whatever was under the mouse would stay lit, and a label under the bar
+    /// would stay up. The window is as small as what it shows, which makes
+    /// leaving it the usual way off a button. The host says the mouse is
+    /// outside, once for each time it leaves, and everything settles.
+    fn notice_the_mouse_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hovered = window.is_window_hovered();
+        if self.window_hovered && !hovered && !self.mouse_told_outside {
+            self.mouse_told_outside = true;
+            self.with_host(cx, |host| host.mouse_left());
+        }
+        self.window_hovered = hovered;
+    }
+}
+
 impl Render for CopilotWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.notice_the_mouse_leaving(window, cx);
         if self.panel_open {
             // The panel shows the line with everything else.
             self.prompting = None;
@@ -923,15 +989,33 @@ impl Render for CopilotWindow {
         if self.morph.is_some_and(|morph| morph.elapsed() >= MORPH) {
             self.morph = None;
         }
+        if self.hint_shown.is_none() {
+            self.hint_held = false;
+        }
+        // A control that left the bar never hears the mouse leave it.
+        if !self.visible
+            || self.prompting.is_some()
+            || self.hint_shown.is_some()
+            || self.model.ending
+            || self.model.notes_path.is_some()
+        {
+            self.caption = None;
+        }
         self.sync_host(cx);
         if !self.panel_open && self.shape.borrow().panel.is_some() {
             self.shape.borrow_mut().panel = None;
             apply_shape(&self.shape, &self.host, cx);
         }
+        // The label under the bar is measured as it is painted; it leaves
+        // the window's shape once the mouse has moved on.
+        if (self.caption.is_none() || !self.visible) && self.shape.borrow().caption.is_some() {
+            self.shape.borrow_mut().caption = None;
+            apply_shape(&self.shape, &self.host, cx);
+        }
         let bar = if self.notes_ready_shown() {
             self.render_notes_ready(cx).into_any_element()
         } else if self.writing_notes_shown() {
-            self.render_writing_pill().into_any_element()
+            self.render_writing_pill(cx).into_any_element()
         } else {
             self.render_bar(window, cx).into_any_element()
         };
@@ -943,6 +1027,10 @@ impl Render for CopilotWindow {
             .text_color(color(TEXT))
             .text_size(px(13.))
             .on_key_down(cx.listener(Self::on_key_down))
+            // The mouse is back inside: its next leaving is told again.
+            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, _| {
+                this.mouse_told_outside = false;
+            }))
             .child(bar)
             .children(panel)
     }

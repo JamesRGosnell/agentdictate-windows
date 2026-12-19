@@ -771,7 +771,7 @@ impl CopilotShortcutConfig {
     /// so users can always recover one slot at a time from the UI).
     pub fn validate_slot(&self, slot_index: usize) -> Result<(), String> {
         let entries = [
-            ("Ask AI", &self.assist, Self::DEFAULT_ASSIST),
+            ("Line to say", &self.assist, Self::DEFAULT_ASSIST),
             ("Hide / show", &self.toggle, Self::DEFAULT_TOGGLE),
             ("Focus question box", &self.ask, Self::DEFAULT_ASK),
             ("Catch up", &self.catch_up, Self::DEFAULT_CATCH_UP),
@@ -806,7 +806,7 @@ impl CopilotShortcutConfig {
     /// Validates all four shortcut overrides and rejects duplicate chords.
     pub fn validate(&self) -> Result<(), String> {
         let entries = [
-            ("Ask AI", &self.assist, Self::DEFAULT_ASSIST),
+            ("Line to say", &self.assist, Self::DEFAULT_ASSIST),
             ("Hide / show", &self.toggle, Self::DEFAULT_TOGGLE),
             ("Focus question box", &self.ask, Self::DEFAULT_ASK),
             ("Catch up", &self.catch_up, Self::DEFAULT_CATCH_UP),
@@ -831,7 +831,7 @@ impl CopilotShortcutConfig {
         Ok(())
     }
 
-    /// Keycap labels for the configured Ask AI shortcut (empty when disabled).
+    /// Keycap labels for the configured line-to-say shortcut (empty when disabled).
     #[must_use]
     pub fn assist_labels(&self) -> Vec<String> {
         match parse_copilot_shortcut(&self.assist) {

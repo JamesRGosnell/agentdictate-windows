@@ -9,6 +9,8 @@ pub(super) struct DatabaseChangeWatcher {
     events: Receiver<notify::Result<Event>>,
     directories: Vec<PathBuf>,
     files: Vec<PathBuf>,
+    /// Folders in which any file's change counts.
+    whole: Vec<PathBuf>,
 }
 impl DatabaseChangeWatcher {
     pub fn new(path: &Path) -> io::Result<Self> {
@@ -22,6 +24,7 @@ impl DatabaseChangeWatcher {
             events,
             directories: vec![],
             files: vec![],
+            whole: vec![],
         };
         result.add_file(path)?;
         result
@@ -52,6 +55,19 @@ impl DatabaseChangeWatcher {
         self.files.push(path.to_owned());
         Ok(())
     }
+    /// Watches every file directly in a folder.
+    pub fn add_directory(&mut self, dir: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let dir = dir.to_owned();
+        if !self.directories.contains(&dir) {
+            self.watcher
+                .watch(&dir, RecursiveMode::NonRecursive)
+                .map_err(io::Error::other)?;
+            self.directories.push(dir.clone());
+        }
+        self.whole.push(dir);
+        Ok(())
+    }
     pub fn wait_for_change(&mut self) -> io::Result<()> {
         loop {
             let event = self
@@ -61,7 +77,12 @@ impl DatabaseChangeWatcher {
                 .map_err(io::Error::other)?;
             if !event.kind.is_access()
                 && (event.paths.is_empty()
-                    || event.paths.iter().any(|path| self.files.contains(path)))
+                    || event.paths.iter().any(|path| {
+                        self.files.contains(path)
+                            || path
+                                .parent()
+                                .is_some_and(|parent| self.whole.iter().any(|dir| dir == parent))
+                    }))
             {
                 return Ok(());
             }

@@ -223,6 +223,77 @@ fn clicks_beside_the_bar_and_panel_pass_through(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_bar_at_rest_names_a_control_only_while_the_mouse_is_on_it(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    // The bar spells nothing out: it is the orb, the status, and icons.
+    for control in [
+        "copilot-assist",
+        "copilot-listen",
+        "copilot-panel",
+        "copilot-hide",
+        "copilot-end",
+    ] {
+        assert!(harness.has(control), "{control}");
+    }
+    assert!(!harness.has("copilot-caption"));
+    let bar = harness.bounds("copilot-bar");
+    assert!(
+        f32::from(bar.size.width) < 360.0,
+        "bar is {:?} wide",
+        bar.size.width
+    );
+    // The name and shortcut show under the bar, inside the window's shape,
+    // without the window growing for them.
+    let hide = harness.bounds("copilot-hide").center();
+    harness
+        .cx
+        .simulate_mouse_move(hide, None::<MouseButton>, Modifiers::none());
+    harness.cx.run_until_parked();
+    assert!(harness.has("copilot-caption"));
+    let caption = harness.bounds("copilot-caption");
+    assert!(caption.top() >= bar.bottom());
+    assert!(
+        f32::from(caption.bottom()) <= 78.0,
+        "{:?}",
+        caption.bottom()
+    );
+    assert_eq!(harness.last_shape().len(), 2);
+    assert_eq!(harness.host_calls(), vec!["resize 720x78"]);
+    // It leaves with the mouse.
+    harness.cx.simulate_mouse_move(
+        point(px(4.), px(70.)),
+        None::<MouseButton>,
+        Modifiers::none(),
+    );
+    harness.cx.run_until_parked();
+    assert!(!harness.has("copilot-caption"));
+    assert_eq!(harness.last_shape().len(), 1);
+}
+
+#[gpui::test]
+fn listening_is_never_paused_from_the_bar_by_accident(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    // The status is where the bar is held; a click on it does nothing.
+    harness.click("copilot-listen");
+    assert!(harness.actions().is_empty());
+    // Pausing is in the panel.
+    harness.click("copilot-panel");
+    harness.click("copilot-pause");
+    assert_eq!(harness.actions(), vec![CopilotAction::ToggleListening]);
+    // Once paused, the bar is the way back.
+    harness.send(CopilotEvent::Listen(ListenState::Paused));
+    harness.click("copilot-panel");
+    harness.click("copilot-listen");
+    assert_eq!(
+        harness.actions(),
+        vec![
+            CopilotAction::ToggleListening,
+            CopilotAction::ToggleListening
+        ]
+    );
+}
+
+#[gpui::test]
 fn ask_ai_asks_for_a_line_and_the_bar_opens_everything_behind_it(cx: &mut TestAppContext) {
     let mut harness = Harness::open(cx);
     harness.click("copilot-assist");
@@ -376,6 +447,7 @@ fn the_wrap_up_sends_the_meeting_to_leadlord_on_a_second_click(cx: &mut TestAppC
 #[gpui::test]
 fn settings_show_the_knowledge_and_what_cannot_be_read(cx: &mut TestAppContext) {
     let mut harness = Harness::open(cx);
+    harness.click("copilot-panel");
     harness.click("copilot-settings");
     assert!(!harness.has("copilot-knowledge-unreadable"));
     harness.send(CopilotEvent::Knowledge(KnowledgeSummary {
@@ -554,7 +626,10 @@ fn the_first_run_hint_is_dismissible_without_context_setup(cx: &mut TestAppConte
     let mut harness = Harness::open_with(cx, CopilotSettings::default());
     harness.click("copilot-panel");
     assert!(harness.has("copilot-welcome"));
-    assert_eq!(harness.host_calls().last().unwrap(), "resize 720x304");
+    // It says what to expect in a few lines, and the panel is no taller
+    // than that takes.
+    let height = last_resize_height(&harness);
+    assert!(height > 200.0 && height <= FULL_HEIGHT, "{height}");
     assert!(!harness.has("copilot-welcome-knowledge"));
     assert!(!harness.has("copilot-welcome-about"));
     harness.click("copilot-welcome-done");
@@ -567,16 +642,16 @@ fn the_first_run_hint_is_dismissible_without_context_setup(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn the_small_first_run_panel_grows_when_live_content_arrives(cx: &mut TestAppContext) {
+fn live_content_takes_the_place_of_the_first_run_hint(cx: &mut TestAppContext) {
     let mut harness = Harness::open_with(cx, CopilotSettings::default());
     harness.click("copilot-panel");
-    assert_eq!(harness.host_calls().last().unwrap(), "resize 720x304");
+    assert!(harness.has("copilot-welcome"));
     harness.send(CopilotEvent::Insights(CopilotInsights {
         topic: "Trial options".into(),
         ..CopilotInsights::default()
     }));
     let height = last_resize_height(&harness);
-    assert!(height > 304.0 && height < FULL_HEIGHT, "{height}");
+    assert!(height < FULL_HEIGHT, "{height}");
     // The panel resizes over several frames, and headless debug bounds can
     // outlive the frame that drew them, so check what replaced the welcome.
     assert!(harness.has("copilot-insights"));
@@ -754,6 +829,7 @@ fn hide_and_the_toggle_shortcut_change_window_visibility(cx: &mut TestAppContext
 #[gpui::test]
 fn the_sheet_offers_six_things_and_links_to_settings(cx: &mut TestAppContext) {
     let mut harness = Harness::open(cx);
+    harness.click("copilot-panel");
     harness.click("copilot-settings");
     for selector in [
         "copilot-answer-mode-auto",
@@ -804,6 +880,7 @@ fn the_sheet_offers_six_things_and_links_to_settings(cx: &mut TestAppContext) {
 fn the_sheet_chooses_when_to_answer_and_the_bar_shows_on_demand(cx: &mut TestAppContext) {
     let mut harness = Harness::open(cx);
     assert!(!harness.has("copilot-assist-on-demand"));
+    harness.click("copilot-panel");
     harness.click("copilot-settings");
     // The choice leads the sheet, ahead of the meeting goal.
     assert!(harness.bounds("copilot-answer-mode-ask").top() < harness.bounds("copilot-goal").top());
@@ -814,7 +891,7 @@ fn the_sheet_chooses_when_to_answer_and_the_bar_shows_on_demand(cx: &mut TestApp
         Some(CopilotAction::UpdateSettings(settings)) if !settings.auto_answer
     ));
     assert!(harness.has("copilot-answer-mode-ask-selected"));
-    // Ask AI on the bar is marked as the way to get an answer.
+    // The orb on the bar is marked as the way to get a line.
     assert!(harness.has("copilot-assist-on-demand"));
     harness.click("copilot-answer-mode-auto");
     assert!(matches!(
@@ -840,13 +917,18 @@ fn ending_the_session_takes_a_confirming_second_click(cx: &mut TestAppContext) {
     assert!(harness.actions().is_empty());
     harness.click("copilot-end");
     assert_eq!(harness.actions(), vec![CopilotAction::End]);
-    // The bar goes at once rather than waiting for the notes.
+    // The bar says at once that the meeting is being saved, rather than
+    // leaving the user to wonder whether the click took.
+    assert!(harness.has("copilot-writing-notes"));
     assert!(
-        harness
+        !harness
             .host_calls()
             .iter()
             .any(|call| call == "visible false")
     );
+    // It leaves once the meeting is open on the Meetings page.
+    harness.send(CopilotEvent::NotesOpened);
+    assert_eq!(harness.host_calls().last().unwrap(), "visible false");
 }
 
 #[gpui::test]
@@ -1241,6 +1323,37 @@ fn hint(kind: HintKind, label: &str, text: &str) -> CopilotEvent {
 }
 
 #[gpui::test]
+fn a_hint_shows_its_time_left_and_can_be_read_again_in_the_panel(cx: &mut TestAppContext) {
+    let mut harness = Harness::open(cx);
+    harness.send(hint(
+        HintKind::Term,
+        "SLA",
+        "the uptime they guarantee, with penalties",
+    ));
+    // It leaves by itself, and shows how long it has.
+    assert!(harness.has("copilot-hint-time"));
+    // Reading it holds it: the mouse on the hint keeps it there.
+    let on_hint = harness.bounds("copilot-hint-text").center();
+    harness
+        .cx
+        .simulate_mouse_move(on_hint, None::<MouseButton>, Modifiers::none());
+    harness.cx.run_until_parked();
+    assert!(harness.hinted().is_some());
+    harness.click("copilot-hint-dismiss");
+    assert_eq!(harness.hinted(), None);
+    // One that was missed is still in the panel, with the ones before it.
+    harness.send(hint(
+        HintKind::Term,
+        "SSO",
+        "one company login for every app",
+    ));
+    harness.click("copilot-hint-dismiss");
+    harness.click("copilot-panel");
+    assert!(harness.has("copilot-hints"));
+    assert!(!harness.has("copilot-empty"));
+}
+
+#[gpui::test]
 fn a_hint_is_one_line_on_the_bar_that_never_opens_the_panel(cx: &mut TestAppContext) {
     let mut harness = Harness::open(cx);
     harness.send(hint(
@@ -1418,6 +1531,7 @@ fn a_prepared_question_goes_on_the_bar_and_leaves_no_answer_behind(cx: &mut Test
     );
     assert!(harness.has("copilot-planned-mark"));
     assert!(!harness.has("copilot-plan"), "the panel stays closed");
+    harness.let_the_bar_settle();
     harness.click("copilot-dismiss");
     assert_eq!(harness.prompted(), None);
     let answers = harness
@@ -1436,7 +1550,9 @@ fn a_prepared_question_never_takes_over_what_is_being_read_or_said(cx: &mut Test
         harness.prompted().as_deref(),
         Some("First question to say out loud?")
     );
+    harness.let_the_bar_settle();
     harness.click("copilot-dismiss");
+    harness.let_the_bar_settle();
     // With the panel open the suggestion joins the questions there.
     harness.click("copilot-plan-progress");
     harness.send(plan_prompt(3, "Third question?", false));
